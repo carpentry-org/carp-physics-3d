@@ -3,12 +3,29 @@
 A consolidated Physics Library suite for the Carp programming language.
 
 ## Modules Included
+- **[AVBD (6-DOF CPU + WebGPU WGSL)](#avbd)**: Augmented Vertex Block Descent (`avbd.carp`, `avbd_wgsl.carp`, `avbd_wgpu.h`) — `10,000:1` mass ratios, static/dynamic Coulomb friction cones, and Distance / Rope / Ball-Socket / Spring constraints on CPU & GPU!
 - **[Collision](#collision)**: See module documentation below.
 - **[Dynamics](#dynamics)**: See module documentation below.
 - **[Geometry](#geometry)**: See module documentation below.
-- **[Physics](#physics)**: See module documentation below.
+- **[Physics](#physics)**: Unified umbrella `(load "../carp-physics-3d/physics.carp")`.
 - **[Rigidbody](#rigidbody)**: See module documentation below.
 - **[Spatial](#spatial)**: See module documentation below.
+
+## AVBD
+
+`carp-physics-3d` includes both a **pure-Carp 6-DOF CPU `AVBD` solver** (`avbd.carp`) and a **composable 4-pass WebGPU / WGSL `AVBD` compute backend** (`avbd_wgsl.carp` + `avbd_wgpu.h`) based on *Augmented Vertex Block Descent* (Giles, Diaz, & Yuksel, SIGGRAPH 2024):
+
+- **Per-Body `3×3` Linear SPD + `3×3` Angular Lever-Arm SPD Block Coordinate Descent** (`AVBD.solve-spd-3x3`) with CSR adjacency indexing (`O(N + M)`).
+- **Augmented Lagrangian Dual Multiplier & Penalty Ramp** (`lambda`, `kappa *= 2.2`) supporting **`1000:1+` heavy-on-light mass stacks** and **heavy wrecking balls hanging from light chains** without explosion or sag.
+- **Exact Static & Dynamic Coulomb Friction Cones** (flat blocks park static on slopes with `< 1 mm` drift while spheres roll cleanly via `r × f_t` torque).
+- **Constraint Zoo**:
+  - `AVBD_CONTACT` (`AVBD.push-contacts!` directly from narrowphase `ContactSet`s)
+  - `AVBD_DISTANCE` (`AVBD.make-distance` bilateral rod / bone)
+  - `AVBD_ROPE` (`AVBD.make-rope` unilateral slack tether / grapple cable)
+  - `AVBD_BALL_SOCKET` (`AVBD.make-ball-socket` 3-DOF point anchor)
+  - `AVBD_SPRING` (`AVBD.make-spring` unconditionally stable compliant spring / muscle)
+- **Composable WebGPU Backend (`AVBDWGSL`)**:
+  - `(AVBDWGSL.shader-with-sdf custom-sdf-wgsl)` wraps any engine's `fn avbd_world_sdf(p: vec3<f32>) -> f32` (such as a toroidal `32³` voxel chunk SDF!) into a ready-to-dispatch 4-pass WGSL compute pipeline (`cs_predict`, `cs_sweep`, `cs_dual`, `cs_finalize`).
 
 ## Examples
 

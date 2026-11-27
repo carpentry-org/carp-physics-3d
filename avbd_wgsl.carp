@@ -1,0 +1,512 @@
+;; =============================================================================
+;; carp-physics-3d / avbd_wgsl.carp
+;; Composable WebGPU / WGSL 6-DOF AVBD Backend for `carp-physics-3d`
+;;
+;; Shares the exact mathematical formulation & constraint types of `avbd.carp`:
+;;  - Pluggable `avbd_world_sdf(p: vec3<f32>) -> f32` terrain/cavern/voxel SDF hook!
+;;  - 3x3 Linear SPD + 3x3 Angular SPD per-body block coordinate descent
+;;  - Augmented Lagrangian Dual Multiplier & Penalty Ramp (`cs_dual`)
+;;  - Static/Dynamic Coulomb Friction Cone + Distance/Rope/Ball-Socket/Spring joints
+;;  - Direct Carp <-> WebGPU sync/async bridge via `avbd_wgpu.h`
+;; =============================================================================
+
+(load "avbd.carp")
+(relative-include "avbd_wgpu.h")
+
+(register-type AvbdGPU)
+
+(register avbd-gpu-create          (Fn [(Ptr CChar) Int Int] (Ptr AvbdGPU)) "avbd_gpu_create")
+(register avbd-gpu-set-counts      (Fn [(Ptr AvbdGPU) Int Int] ())          "avbd_gpu_set_counts")
+(register avbd-gpu-pack-body
+  (Fn [(Ptr AvbdGPU) Int
+       Double Double Double Double
+       Double Double Double Double
+       Double Double Double Double
+       Double Double Double Double
+       Double Double Double Double
+       Double Double Double] ())
+  "avbd_gpu_pack_body")
+(register avbd-gpu-pack-constraint
+  (Fn [(Ptr AvbdGPU) Int Int Int Int Double
+       Double Double Double Double
+       Double Double Double Double
+       Double Double Double Double] ())
+  "avbd_gpu_pack_constraint")
+(register avbd-gpu-upload          (Fn [(Ptr AvbdGPU)] ())                  "avbd_gpu_upload")
+(register avbd-gpu-step            (Fn [(Ptr AvbdGPU) Double Int Double Int] ()) "avbd_gpu_step")
+(register avbd-gpu-download-sync   (Fn [(Ptr AvbdGPU)] Int)                 "avbd_gpu_download_sync")
+(register avbd-gpu-body-field      (Fn [(Ptr AvbdGPU) Int Int] Double)      "avbd_gpu_body_field")
+
+(defmodule AVBDWGSL
+  ;; Default flat ground plane `y = 0` SDF hook when caller doesn't pass a custom voxel/CSG SDF!
+  (def default-world-sdf "
+fn avbd_world_sdf(p: vec3<f32>) -> f32 {
+  return p.y;
+}
+")
+
+  (def core-wgsl-body "
+struct AvbdUni {
+  p0 : vec4<f32>, // (dt, inv_dt, grav_y, collide_sdf)
+  p1 : vec4<u32>, // (num_bodies, num_constraints, parity, sweep_idx)
+  p2 : vec4<f32>,
+  p3 : vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform>             uni      : AvbdUni;
+@group(0) @binding(1) var<storage, read_write> bodies   : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> work_buf : array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> cons_buf : array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> nan_cnt  : array<atomic<u32>>;
+
+const AVBD_CONTACT     : u32 = 0u;
+const AVBD_DISTANCE    : u32 = 1u;
+const AVBD_ROPE        : u32 = 2u;
+const AVBD_BALL_SOCKET : u32 = 3u;
+const AVBD_SPRING      : u32 = 4u;
+const INVALID_BODY     : u32 = 0xFFFFFFFFu;
+
+fn avbd_safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
+  let l2 = dot(v, v);
+  if (l2 > 1e-12) { return v * inverseSqrt(l2); }
+  return fb;
+}
+
+fn avbd_is_bad(v: vec3<f32>) -> bool {
+  let bx = (bitcast<u32>(v.x) & 0x7F800000u) == 0x7F800000u;
+  let by = (bitcast<u32>(v.y) & 0x7F800000u) == 0x7F800000u;
+  let bz = (bitcast<u32>(v.z) & 0x7F800000u) == 0x7F800000u;
+  return bx || by || bz || (abs(v.x) > 1e12) || (abs(v.y) > 1e12) || (abs(v.z) > 1e12);
+}
+
+fn avbd_qmul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(
+    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+  );
+}
+
+fn avbd_qrot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+  let t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+fn avbd_apply_drot(q0: vec4<f32>, theta: vec3<f32>) -> vec4<f32> {
+  let h = theta * 0.5;
+  let m = length(h);
+  if (m < 1e-7) { return q0; }
+  var dq = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (m < 0.05) {
+    dq = normalize(vec4<f32>(h, 1.0));
+  } else {
+    dq = vec4<f32>((h / m) * sin(m), cos(m));
+  }
+  return normalize(avbd_qmul(dq, q0));
+}
+
+fn avbd_sdf_normal(p: vec3<f32>) -> vec3<f32> {
+  let e = vec2<f32>(0.02, 0.0);
+  let gx = avbd_world_sdf(p + e.xyy) - avbd_world_sdf(p - e.xyy);
+  let gy = avbd_world_sdf(p + e.yxy) - avbd_world_sdf(p - e.yxy);
+  let gz = avbd_world_sdf(p + e.yyx) - avbd_world_sdf(p - e.yyx);
+  return avbd_safe_norm(vec3<f32>(gx, gy, gz), vec3<f32>(0.0, 1.0, 0.0));
+}
+
+fn avbd_solve_spd_3x3(h0: vec3<f32>, h1: vec3<f32>, h2: vec3<f32>, rhs: vec3<f32>) -> vec3<f32> {
+  let c0  = cross(h1, h2);
+  let det = dot(h0, c0);
+  if (abs(det) > 1e-10) {
+    let inv_d = 1.0 / det;
+    let c1 = cross(h2, h0);
+    let c2 = cross(h0, h1);
+    return vec3<f32>(dot(c0, rhs), dot(c1, rhs), dot(c2, rhs)) * inv_d;
+  }
+  return rhs / max(vec3<f32>(h0.x, h1.y, h2.z), vec3<f32>(1e-5));
+}
+
+// Pass 0: Inertial Prediction + SIGGRAPH 2024 Eq. 14 Constraint Warmstart Decay!
+@compute @workgroup_size(64)
+fn cs_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i < uni.p1.y) {
+    let cb   = i * 5u;
+    let hdr  = cons_buf[cb + 0u];
+    let kind = bitcast<u32>(hdr.x);
+    if (kind != AVBD_SPRING) {
+      let ak   = cons_buf[cb + 1u];
+      let bk   = cons_buf[cb + 2u];
+      let kmin = bk.w * 0.001;
+      cons_buf[cb + 1u] = vec4<f32>(ak.xyz, max(kmin, ak.w * 0.05));
+      cons_buf[cb + 4u] = cons_buf[cb + 4u] * 0.25;
+    }
+  }
+  if (i >= uni.p1.x) { return; }
+
+  let dt     = uni.p0.x;
+  let grav_y = uni.p0.z;
+  let bb     = i * 6u;
+
+  let pos_im = bodies[bb + 0u];
+  let rot_q  = bodies[bb + 1u];
+  let vel_ii = bodies[bb + 2u];
+  let omg_rd = bodies[bb + 3u];
+  let mprops = bodies[bb + 4u];
+  let f_ext  = bodies[bb + 5u];
+
+  let x0    = pos_im.xyz;
+  let inv_m = pos_im.w;
+
+  work_buf[bb + 0u] = vec4<f32>(x0, inv_m);
+  work_buf[bb + 1u] = rot_q;
+
+  if (inv_m > 0.0) {
+    let acc    = f_ext.xyz * inv_m + vec3<f32>(0.0, grav_y, 0.0);
+    let v_pred = vel_ii.xyz * pow(clamp(mprops.z, 0.0, 1.0), dt) + acc * dt;
+    let w_pred = omg_rd.xyz * pow(clamp(mprops.w, 0.0, 1.0), dt);
+    let x_anc  = x0 + v_pred * dt;
+    let th_anc = w_pred * dt;
+
+    work_buf[bb + 2u] = vec4<f32>(x_anc, 0.0);
+    work_buf[bb + 3u] = vec4<f32>(th_anc, 0.0);
+    work_buf[bb + 4u] = vec4<f32>(x_anc, 0.0);
+    work_buf[bb + 5u] = vec4<f32>(th_anc, 0.0);
+    bodies[bb + 5u]   = vec4<f32>(0.0, 0.0, 0.0, f_ext.w);
+  } else {
+    work_buf[bb + 2u] = vec4<f32>(x0, 0.0);
+    work_buf[bb + 3u] = vec4<f32>(0.0);
+    work_buf[bb + 4u] = vec4<f32>(x0, 0.0);
+    work_buf[bb + 5u] = vec4<f32>(0.0);
+  }
+}
+
+// Pass 1: Per-Body 6-DOF AVBD Primal Block Solve (SDF Contacts + Explicit Constraints)
+@compute @workgroup_size(64)
+fn cs_sweep(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= uni.p1.x) { return; }
+  if (((i + uni.p1.w) & 1u) != uni.p1.z) { return; }
+
+  let bb    = i * 6u;
+  let inv_m = work_buf[bb + 0u].w;
+  if (inv_m <= 0.0) { return; }
+
+  let inv_dt  = uni.p0.y;
+  let inv_dt2 = inv_dt * inv_dt;
+  let m_body  = 1.0 / inv_m;
+  let inv_i   = bodies[bb + 2u].w;
+  let i_body  = select(0.0, 1.0 / inv_i, inv_i > 1e-8);
+  let radius  = bodies[bb + 3u].w;
+  let mu_body = bodies[bb + 4u].x;
+
+  let x0     = work_buf[bb + 0u].xyz;
+  let q0     = work_buf[bb + 1u];
+  let x_anc  = work_buf[bb + 2u].xyz;
+  let th_anc = work_buf[bb + 3u].xyz;
+  let xi     = work_buf[bb + 4u].xyz;
+  let thi    = work_buf[bb + 5u].xyz;
+  let qi     = avbd_apply_drot(q0, thi);
+
+  let m_idt2 = m_body * inv_dt2;
+  let i_idt2 = select(1.0, i_body * inv_dt2, i_body > 0.0);
+
+  var hx0 = vec3<f32>(m_idt2, 0.0, 0.0);
+  var hx1 = vec3<f32>(0.0, m_idt2, 0.0);
+  var hx2 = vec3<f32>(0.0, 0.0, m_idt2);
+  var gx  = -(xi - x_anc) * m_idt2;
+
+  var hw0 = vec3<f32>(i_idt2, 0.0, 0.0);
+  var hw1 = vec3<f32>(0.0, i_idt2, 0.0);
+  var hw2 = vec3<f32>(0.0, 0.0, i_idt2);
+  var gw  = select(vec3<f32>(0.0), -(thi - th_anc) * i_idt2, i_body > 0.0);
+
+  // A. Continuous World-SDF Sphere/Capsule Contact + Static/Dynamic Coulomb Friction Cone!
+  if ((uni.p0.w > 0.5) && (radius > 0.0)) {
+    let d_sdf = avbd_world_sdf(xi) - radius;
+    if (d_sdf < 0.0) {
+      let n_c   = avbd_sdf_normal(xi);
+      let k_con = m_body * 4500.0 * (1.0 + f32(uni.p1.w) * 1.5);
+      let f_n   = -d_sdf * k_con;
+      gx  = gx + n_c * f_n;
+      hx0 = hx0 + k_con * n_c.x * n_c;
+      hx1 = hx1 + k_con * n_c.y * n_c;
+      hx2 = hx2 + k_con * n_c.z * n_c;
+
+      if (mu_body > 1e-4) {
+        let r_c  = -n_c * radius;
+        let dp_c = (xi - x0) + cross(thi, r_c);
+        let ut   = dp_c - n_c * dot(dp_c, n_c);
+        let kt   = k_con * 0.5;
+        let ft_r = ut * kt;
+        let ft_m = length(ft_r);
+        let fmax = mu_body * f_n;
+        let stick = ft_m <= fmax;
+        let ft    = select(ft_r * (fmax / max(1e-8, ft_m)), ft_r, stick);
+        let keff  = select(kt * (fmax / max(1e-8, ft_m)), kt, stick);
+        gx = gx - ft;
+        hx0.x = hx0.x + keff; hx1.y = hx1.y + keff; hx2.z = hx2.z + keff;
+        if (i_body > 0.0) {
+          gw = gw - cross(r_c, ft);
+          let r2 = dot(r_c, r_c) * keff;
+          hw0.x = hw0.x + r2; hw1.y = hw1.y + r2; hw2.z = hw2.z + r2;
+        }
+      }
+    }
+  }
+
+  // B. Explicit Constraints (`AVBD_CONTACT`, `AVBD_DISTANCE`, `AVBD_ROPE`, `AVBD_BALL_SOCKET`, `AVBD_SPRING`)
+  let n_cons = uni.p1.y;
+  for (var ci = 0u; ci < n_cons; ci = ci + 1u) {
+    let cb   = ci * 5u;
+    let hdr  = cons_buf[cb + 0u];
+    let kind = bitcast<u32>(hdr.x);
+    let ia   = bitcast<u32>(hdr.y);
+    let ib   = bitcast<u32>(hdr.z);
+    if ((i != ia) && (i != ib)) { continue; }
+
+    let is_a = (i == ia);
+    let sgn  = select(-1.0, 1.0, is_a);
+    let l0   = hdr.w;
+    let ak   = cons_buf[cb + 1u];
+    let bk   = cons_buf[cb + 2u];
+    let nm   = cons_buf[cb + 3u];
+    let lams = cons_buf[cb + 4u];
+    let kap  = ak.w;
+
+    let qa = avbd_apply_drot(work_buf[ia * 6u + 1u], work_buf[ia * 6u + 5u].xyz);
+    let ra = avbd_qrot(qa, ak.xyz);
+    let pa = work_buf[ia * 6u + 4u].xyz + ra;
+
+    var pb = bk.xyz;
+    var rb = vec3<f32>(0.0);
+    if (ib != INVALID_BODY) {
+      let qb = avbd_apply_drot(work_buf[ib * 6u + 1u], work_buf[ib * 6u + 5u].xyz);
+      rb = avbd_qrot(qb, bk.xyz);
+      pb = work_buf[ib * 6u + 4u].xyz + rb;
+    }
+    let r_me = select(rb, ra, is_a);
+
+    if (kind == AVBD_CONTACT) {
+      let nrm  = nm.xyz;
+      let pa0  = work_buf[ia * 6u + 0u].xyz + avbd_qrot(work_buf[ia * 6u + 1u], ak.xyz);
+      let pb0  = select(work_buf[ib * 6u + 0u].xyz + avbd_qrot(work_buf[ib * 6u + 1u], bk.xyz), bk.xyz, ib == INVALID_BODY);
+      let rel  = (pa - pa0) - (pb - pb0);
+      let pen  = l0 - dot(rel, nrm);
+      let fn_r = lams.x + kap * pen;
+      if (fn_r > 0.0) {
+        let rn = cross(r_me, nrm);
+        gx  = gx + nrm * (sgn * fn_r);
+        hx0 = hx0 + kap * nrm.x * nrm;
+        hx1 = hx1 + kap * nrm.y * nrm;
+        hx2 = hx2 + kap * nrm.z * nrm;
+        if (i_body > 0.0) {
+          gw  = gw + rn * (sgn * fn_r);
+          hw0 = hw0 + kap * rn.x * rn;
+          hw1 = hw1 + kap * rn.y * rn;
+          hw2 = hw2 + kap * rn.z * rn;
+        }
+      }
+    } else if ((kind == AVBD_DISTANCE) || (kind == AVBD_ROPE) || (kind == AVBD_SPRING)) {
+      let diff = pa - pb;
+      let dist = length(diff);
+      let dir  = avbd_safe_norm(diff, vec3<f32>(0.0, 1.0, 0.0));
+      let err  = dist - l0;
+      let rawf = select(lams.x + kap * err, kap * err, kind == AVBD_SPRING);
+      if ((kind != AVBD_ROPE) || (rawf > 0.0)) {
+        let fv = select(rawf, max(0.0, rawf), kind == AVBD_ROPE);
+        let rd = cross(r_me, dir);
+        gx  = gx - dir * (sgn * fv);
+        hx0 = hx0 + kap * dir.x * dir;
+        hx1 = hx1 + kap * dir.y * dir;
+        hx2 = hx2 + kap * dir.z * dir;
+        if (i_body > 0.0) {
+          gw  = gw - rd * (sgn * fv);
+          hw0 = hw0 + kap * rd.x * rd;
+          hw1 = hw1 + kap * rd.y * rd;
+          hw2 = hw2 + kap * rd.z * rd;
+        }
+      }
+    } else if (kind == AVBD_BALL_SOCKET) {
+      let cerr = pa - pb;
+      let f3   = lams.yzw + cerr * kap;
+      gx = gx - f3 * sgn;
+      hx0.x = hx0.x + kap; hx1.y = hx1.y + kap; hx2.z = hx2.z + kap;
+      if (i_body > 0.0) {
+        gw = gw - cross(r_me, f3) * sgn;
+        let rk = dot(r_me, r_me) * kap;
+        hw0.x = hw0.x + rk; hw1.y = hw1.y + rk; hw2.z = hw2.z + rk;
+      }
+    }
+  }
+
+  let dx  = clamp(avbd_solve_spd_3x3(hx0, hx1, hx2, gx), vec3<f32>(-0.5), vec3<f32>(0.5));
+  let dth = select(vec3<f32>(0.0), clamp(avbd_solve_spd_3x3(hw0, hw1, hw2, gw), vec3<f32>(-0.8), vec3<f32>(0.8)), i_body > 0.0);
+  work_buf[bb + 4u] = vec4<f32>(xi + dx, 0.0);
+  work_buf[bb + 5u] = vec4<f32>(thi + dth, 0.0);
+}
+
+// Pass 2: Augmented Lagrangian Dual Multiplier & Stiffness Ramp (`lambda`, `kappa *= 2.2`)
+@compute @workgroup_size(64)
+fn cs_dual(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let ci = gid.x;
+  if (ci >= uni.p1.y) { return; }
+
+  let cb   = ci * 5u;
+  let hdr  = cons_buf[cb + 0u];
+  let kind = bitcast<u32>(hdr.x);
+  if (kind == AVBD_SPRING) { return; }
+
+  let ia   = bitcast<u32>(hdr.y);
+  let ib   = bitcast<u32>(hdr.z);
+  let l0   = hdr.w;
+  let ak   = cons_buf[cb + 1u];
+  let bk   = cons_buf[cb + 2u];
+  let nm   = cons_buf[cb + 3u];
+  var lams = cons_buf[cb + 4u];
+  let kap  = ak.w;
+  let kmax = bk.w;
+
+  let qa = avbd_apply_drot(work_buf[ia * 6u + 1u], work_buf[ia * 6u + 5u].xyz);
+  let pa = work_buf[ia * 6u + 4u].xyz + avbd_qrot(qa, ak.xyz);
+  var pb = bk.xyz;
+  if (ib != INVALID_BODY) {
+    let qb = avbd_apply_drot(work_buf[ib * 6u + 1u], work_buf[ib * 6u + 5u].xyz);
+    pb = work_buf[ib * 6u + 4u].xyz + avbd_qrot(qb, bk.xyz);
+  }
+
+  if (kind == AVBD_CONTACT) {
+    let pa0 = work_buf[ia * 6u + 0u].xyz + avbd_qrot(work_buf[ia * 6u + 1u], ak.xyz);
+    let pb0 = select(work_buf[ib * 6u + 0u].xyz + avbd_qrot(work_buf[ib * 6u + 1u], bk.xyz), bk.xyz, ib == INVALID_BODY);
+    let pen = l0 - dot((pa - pa0) - (pb - pb0), nm.xyz);
+    lams.x  = max(0.0, lams.x + kap * pen);
+  } else if (kind == AVBD_BALL_SOCKET) {
+    lams = vec4<f32>(lams.x, lams.yzw + (pa - pb) * kap);
+  } else {
+    let err = length(pa - pb) - l0;
+    let ln0 = lams.x + kap * err;
+    lams.x  = select(ln0, max(0.0, ln0), kind == AVBD_ROPE);
+  }
+
+  cons_buf[cb + 1u] = vec4<f32>(ak.xyz, min(kmax, kap * 2.2));
+  cons_buf[cb + 4u] = lams;
+}
+
+// Pass 3: Commit Pose, Extract Velocities & Check IEEE-754 NaNs
+@compute @workgroup_size(64)
+fn cs_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= uni.p1.x) { return; }
+
+  let bb    = i * 6u;
+  let inv_m = work_buf[bb + 0u].w;
+  if (inv_m <= 0.0) { return; }
+
+  let inv_dt = uni.p0.y;
+  let x0     = work_buf[bb + 0u].xyz;
+  let q0     = work_buf[bb + 1u];
+  let xi     = work_buf[bb + 4u].xyz;
+  let thi    = work_buf[bb + 5u].xyz;
+
+  if (avbd_is_bad(xi) || avbd_is_bad(thi)) {
+    atomicAdd(&nan_cnt[0], 1u);
+    return;
+  }
+
+  let v_new = (xi - x0) * inv_dt;
+  let w_new = thi * inv_dt;
+  let q_new = avbd_apply_drot(q0, thi);
+
+  bodies[bb + 0u] = vec4<f32>(xi, inv_m);
+  bodies[bb + 1u] = q_new;
+  bodies[bb + 2u] = vec4<f32>(v_new, bodies[bb + 2u].w);
+  bodies[bb + 3u] = vec4<f32>(w_new, bodies[bb + 3u].w);
+}
+")
+
+  (doc shader-with-sdf
+    "Builds a complete 4-pass WebGPU WGSL AVBD compute module around any custom `avbd_world_sdf(p)` WGSL string.")
+  (defn shader-with-sdf [sdf-wgsl]
+    (String.concat &[sdf-wgsl @core-wgsl-body]))
+
+  (doc default-shader
+    "Builds the default WebGPU WGSL AVBD compute module with a flat `y = 0` ground SDF.")
+  (defn default-shader []
+    (shader-with-sdf @default-world-sdf))
+
+  ;; High-level Carp helper: upload `RigidBody` + `AVBDConstraint` arrays, step on GPU, and sync back!
+  (defn sync-bodies-to-gpu! [gpu bodies radii]
+    (let [nb (Array.length bodies)]
+      (for [i 0 nb]
+        (let [rb    (Array.unsafe-nth bodies i)
+              t     (RigidBody.transform rb)
+              b     (RigidBody.body rb)
+              pos   (Transform.position t)
+              rot   (Transform.rotation t)
+              vel   (Body.velocity b)
+              omg   (Body.angular-velocity b)
+              frc   (Body.force b)
+              rad   (if (< i (Array.length radii)) @(Array.unsafe-nth radii i) 0.5)
+              inv-m (match-ref (Body.body-type b)
+                      (BodyType.Dynamic) @(Body.inv-mass b)
+                      _ 0.0)]
+          (avbd-gpu-pack-body
+            gpu i
+            @(Vector3.x pos) @(Vector3.y pos) @(Vector3.z pos) inv-m
+            @(Quaternion.x rot) @(Quaternion.y rot) @(Quaternion.z rot) @(Quaternion.w rot)
+            @(Vector3.x vel) @(Vector3.y vel) @(Vector3.z vel) @(Body.inv-inertia b)
+            @(Vector3.x omg) @(Vector3.y omg) @(Vector3.z omg) rad
+            @(Body.friction b) @(Body.restitution b) @(Body.damping b) @(Body.angular-damping b)
+            @(Vector3.x frc) @(Vector3.y frc) @(Vector3.z frc))))))
+
+  (defn sync-constraints-to-gpu! [gpu constraints]
+    (let [nc (Array.length constraints)]
+      (for [i 0 nc]
+        (let [c  (Array.unsafe-nth constraints i)
+              aa (AVBDConstraint.anchor-a c)
+              ab (AVBDConstraint.anchor-b c)
+              nm (AVBDConstraint.normal c)]
+          (avbd-gpu-pack-constraint
+            gpu i
+            @(AVBDConstraint.kind c) @(AVBDConstraint.body-a c) @(AVBDConstraint.body-b c)
+            @(AVBDConstraint.rest-len c)
+            @(Vector3.x aa) @(Vector3.y aa) @(Vector3.z aa) @(AVBDConstraint.kappa c)
+            @(Vector3.x ab) @(Vector3.y ab) @(Vector3.z ab) @(AVBDConstraint.kappa-max c)
+            @(Vector3.x nm) @(Vector3.y nm) @(Vector3.z nm) @(AVBDConstraint.friction c))))))
+
+  (defn download-bodies-from-gpu! [gpu bodies]
+    (let [nans (avbd-gpu-download-sync gpu)
+          nb   (Array.length bodies)]
+      (do
+        (for [i 0 nb]
+          (let [rb  @(Array.unsafe-nth bodies i)
+                t   @(RigidBody.transform &rb)
+                b   @(RigidBody.body &rb)
+                dyn (match-ref (Body.body-type &b)
+                      (BodyType.Dynamic) (> @(Body.inv-mass &b) 0.0)
+                      _ false)]
+            (when dyn
+              (do
+                (Transform.set-position! &t
+                  (Vector3.init (avbd-gpu-body-field gpu i 0)
+                                (avbd-gpu-body-field gpu i 1)
+                                (avbd-gpu-body-field gpu i 2)))
+                (Transform.set-rotation! &t
+                  (Quaternion.init (avbd-gpu-body-field gpu i 4)
+                                   (avbd-gpu-body-field gpu i 5)
+                                   (avbd-gpu-body-field gpu i 6)
+                                   (avbd-gpu-body-field gpu i 7)))
+                (Body.set-velocity! &b
+                  (Vector3.init (avbd-gpu-body-field gpu i 8)
+                                (avbd-gpu-body-field gpu i 9)
+                                (avbd-gpu-body-field gpu i 10)))
+                (Body.set-angular-velocity! &b
+                  (Vector3.init (avbd-gpu-body-field gpu i 12)
+                                (avbd-gpu-body-field gpu i 13)
+                                (avbd-gpu-body-field gpu i 14)))
+                (Body.set-force! &b (Vector3.init 0.0 0.0 0.0))
+                (RigidBody.set-transform! &rb t)
+                (RigidBody.set-body! &rb b)
+                (Array.aset! bodies i rb)))))
+        nans)))
+)

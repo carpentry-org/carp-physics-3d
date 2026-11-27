@@ -1,0 +1,13 @@
+;; =============================================================================
+;; carp-physics-3d / physics.carp
+;; Unified Umbrella Module for `carp-physics-3d` (Geometry, Collision, SpatialGrid,
+;; RigidBody, Legacy Impulse `Solver`, and 6-DOF `AVBD` CPU Solver)
+;; =============================================================================
+
+(load "geometry.carp")
+(load "dynamics.carp")
+(load "rigidbody.carp")
+(load "grid.carp")
+(load "collision.carp")
+(load "solver.carp")
+(load "avbd.carp")
