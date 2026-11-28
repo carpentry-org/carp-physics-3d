@@ -16,7 +16,7 @@
 ;;  - Velocity-level Newtonian Restitution Post-Pass for elastic collisions (`e > 0`)
 ;; =============================================================================
 
-(load "../carp-math/transform.carp")
+(load "git@github.com:carpentry-org/carp-math@master" "transform.carp")
 (load "dynamics.carp")
 (load "rigidbody.carp")
 (load "collision.carp")

@@ -19,6 +19,7 @@
 ;;     + tangent-plane multi-point support manifold for flat cylinders/cones/hulls.
 ;; =============================================================================
 
+(load "git@github.com:carpentry-org/carp-math@master" "transform.carp")
 (load "geometry.carp")
 (use Geometry)
 (use Vector3)
