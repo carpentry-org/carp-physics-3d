@@ -1,10 +1,13 @@
 ;; =============================================================================
 ;; carp-physics-3d / physics.carp
-;; Unified Umbrella Module for `carp-physics-3d` (Geometry, Collision, SpatialGrid,
-;; RigidBody, Legacy Impulse `Solver`, and 6-DOF `AVBD` CPU Solver)
+;; Unified Umbrella Module for `carp-physics-3d` (Geometry, Dynamic SAH `BVH`,
+;; Universal `GJKEPA` Convex Narrowphase, Collision, SpatialGrid, RigidBody,
+;; Legacy Impulse `Solver`, and 6-DOF `AVBD` CPU Solver)
 ;; =============================================================================
 
 (load "geometry.carp")
+(load "bvh.carp")
+(load "gjk_epa.carp")
 (load "dynamics.carp")
 (load "rigidbody.carp")
 (load "grid.carp")

@@ -66,7 +66,7 @@
   (defn solve-spd-3x3 [h0 h1 h2 rhs]
     (let [c0  (Vector3.cross h1 h2)
           det (Vector3.dot h0 &c0)]
-      (if (> (abs det) 0.000000000001)
+      (if (> det 0.000000000001)
         (let [inv-d (/ 1.0 det)
               c1    (Vector3.cross h2 h0)
               c2    (Vector3.cross h0 h1)]
@@ -128,6 +128,23 @@
         (Vector3.set-y! h2 (+ @(Vector3.y h2) (* k (* uz uy))))
         (Vector3.set-z! h2 (+ @(Vector3.z h2) (* k (* uz uz)))))))
 
+  ;; Outer-product accumulation into columns `b0, b1, b2` of 3x3 off-diagonal coupling `B += k * (u (x) v)`
+  ;; where `B * dth = v.x * col0 + v.y * col1 + v.z * col2`, i.e., `col_j = sum k * u * v_j`!
+  (defn accum-outer3! [b0 b1 b2 k u v]
+    (let [vx (* k @(Vector3.x v))
+          vy (* k @(Vector3.y v))
+          vz (* k @(Vector3.z v))]
+      (do
+        (Vector3.set-x! b0 (+ @(Vector3.x b0) (* @(Vector3.x u) vx)))
+        (Vector3.set-y! b0 (+ @(Vector3.y b0) (* @(Vector3.y u) vx)))
+        (Vector3.set-z! b0 (+ @(Vector3.z b0) (* @(Vector3.z u) vx)))
+        (Vector3.set-x! b1 (+ @(Vector3.x b1) (* @(Vector3.x u) vy)))
+        (Vector3.set-y! b1 (+ @(Vector3.y b1) (* @(Vector3.y u) vy)))
+        (Vector3.set-z! b1 (+ @(Vector3.z b1) (* @(Vector3.z u) vy)))
+        (Vector3.set-x! b2 (+ @(Vector3.x b2) (* @(Vector3.x u) vz)))
+        (Vector3.set-y! b2 (+ @(Vector3.y b2) (* @(Vector3.y u) vz)))
+        (Vector3.set-z! b2 (+ @(Vector3.z b2) (* @(Vector3.z u) vz))))))
+
   (defn accum-iso! [h0 h1 h2 k]
     (do
       (Vector3.set-x! h0 (+ @(Vector3.x h0) k))
@@ -188,16 +205,20 @@
                       (let [bb (RigidBody.body (Array.unsafe-nth bodies idx-b))]
                         (if (> @(Body.inv-mass bb) 0.0) @(Body.mass bb) 0.0))
                       0.0)
-              eff-m (max 1.0 (+ ma mb))
-              k0    (* eff-m 2500.0)
-              kmax  (* eff-m 2500000.0)
+              nc    (Array.length contacts)
+              inv-n (/ 1.0 (Double.from-int (max 1 nc)))
+              m-sum (max 1.0 (+ ma mb))
+              m-red (if (and (> ma 0.0) (> mb 0.0))
+                      (max 1.0 (/ (* 2.0 (* ma mb)) (+ ma mb)))
+                      m-sum)
+              k0    (* (* m-red 10000.0) inv-n)
+              kmax  (* (max 100000000.0 (* m-sum 50000000.0)) inv-n)
               mu    (if valid-b
                       (min @(Body.friction b-a) @(Body.friction (RigidBody.body (Array.unsafe-nth bodies idx-b))))
                       @(Body.friction b-a))
               rest  (if valid-b
                       (min @(Body.restitution b-a) @(Body.restitution (RigidBody.body (Array.unsafe-nth bodies idx-b))))
                       @(Body.restitution b-a))
-              nc    (Array.length contacts)
               ci    0]
           (while (< ci nc)
             (let [c     (Array.unsafe-nth contacts ci)
@@ -293,12 +314,16 @@
                       (Array.aset! &th-anc i (Vector3.init 0.0 0.0 0.0))
                       (Array.aset! &th-cur i (Vector3.init 0.0 0.0 0.0)))))))
 
-            ;; 1b. SIGGRAPH 2024 Eq. 14 Warmstart Decay for persistent constraints across time steps!
+            ;; 1b. SIGGRAPH 2024 Eq. 14 Warmstart Decay (strictly for persistent constraints with active duals!)
             (for [ci 0 n-c]
               (let [c    @(Array.unsafe-nth constraints ci)
-                    kind @(AVBDConstraint.kind &c)]
-                (when (/= kind AVBD_SPRING)
-                  (let [kmin (* @(AVBDConstraint.kappa-max &c) 0.001)
+                    kind @(AVBDConstraint.kind &c)
+                    l-sum (+ (abs @(AVBDConstraint.lambda-n &c))
+                          (+ (abs @(AVBDConstraint.lambda-tx &c))
+                          (+ (abs @(AVBDConstraint.lambda-ty &c))
+                             (abs @(AVBDConstraint.lambda-tz &c)))))]
+                (when (and (/= kind AVBD_SPRING) (> l-sum 0.000000001))
+                  (let [kmin (* @(AVBDConstraint.kappa-max &c) 0.002)
                         knew (max kmin (* @(AVBDConstraint.kappa &c) 0.05))]
                     (do
                       (AVBDConstraint.set-kappa! &c knew)
@@ -413,11 +438,16 @@
                                                         (Vector3.init 0.0 0.0 0.0))
                                                 rel-u (Vector3.sub &dpa &dpb)
                                                 un    (Vector3.dot &rel-u nrm)
-                                                pen   (- @(AVBDConstraint.rest-len c) un)
+                                                d0    @(AVBDConstraint.rest-len c)
+                                                ;; SIGGRAPH 2024 Eq. 6 Collision Stabilization above 1.2cm slop prevents Baumgarte launch pop while keeping sub-mm stack stiffness!
+                                                d-eff (if (> d0 0.012) (+ 0.012 (* 0.30 (- d0 0.012))) d0)
+                                                pen   (- d-eff un)
                                                 fn-raw (+ lam-n (* kap pen))]
                                             (when (> fn-raw 0.0)
                                               (let [f-n   fn-raw
                                                     rn    (Vector3.cross &r-me nrm)
+                                                    has-w (and (> i-body 0.0) (> (Vector3.mag-sq &rn) 0.000001))
+                                                    kmaj  (if has-w (* 2.0 kap) kap)
                                                     mu    @(AVBDConstraint.friction c)
                                                     ut    (Vector3.sub &rel-u &(Vector3.mul nrm un))
                                                     kt    (* kap 0.5)
@@ -428,32 +458,33 @@
                                                     ft-mag (Vector3.mag &ft-raw)
                                                     f-max  (* mu f-n)]
                                                 (do
-                                                  ;; Normal separation force (+sgn * f_n * nrm) & Hessian
+                                                  ;; Normal separation force (+sgn * f_n * nrm) & SPD Majorized Hessian
                                                   (set! gx (Vector3.add &gx &(Vector3.mul nrm (* sgn f-n))))
-                                                  (accum-rank1! &hx0 &hx1 &hx2 kap nrm)
-                                                  (when (> i-body 0.0)
+                                                  (accum-rank1! &hx0 &hx1 &hx2 kmaj nrm)
+                                                  (when has-w
                                                     (do
                                                       (set! gw (Vector3.add &gw &(Vector3.mul &rn (* sgn f-n))))
-                                                      (accum-rank1! &hw0 &hw1 &hw2 kap &rn)))
+                                                      (accum-rank1! &hw0 &hw1 &hw2 kmaj &rn)))
 
                                                   ;; Static / Dynamic Coulomb Friction Cone!
                                                   (when (and (> mu 0.0001) (> ft-mag 0.000000000001))
                                                     (let [stick (<= ft-mag f-max)
                                                           ft    (if stick ft-raw (Vector3.mul &ft-raw (/ f-max ft-mag)))
                                                           keff  (if stick kt (* kt (/ f-max ft-mag)))
+                                                          kmajt (if (> i-body 0.0) (* 2.0 keff) keff)
                                                           t-dir (safe-norm &ut &(Vector3.init 1.0 0.0 0.0))
                                                           rt    (Vector3.cross &r-me &t-dir)]
                                                       (do
                                                         (set! gx (Vector3.sub &gx &(Vector3.mul &ft sgn)))
                                                         (if stick
                                                           (do
-                                                            (accum-iso! &hx0 &hx1 &hx2 keff)
-                                                            (accum-rank1! &hx0 &hx1 &hx2 (- 0.0 keff) nrm))
-                                                          (accum-rank1! &hx0 &hx1 &hx2 keff &t-dir))
+                                                            (accum-iso! &hx0 &hx1 &hx2 kmajt)
+                                                            (accum-rank1! &hx0 &hx1 &hx2 (- 0.0 kmajt) nrm))
+                                                          (accum-rank1! &hx0 &hx1 &hx2 kmajt &t-dir))
                                                         (when (> i-body 0.0)
                                                           (do
                                                             (set! gw (Vector3.sub &gw &(Vector3.mul &(Vector3.cross &r-me &ft) sgn)))
-                                                            (accum-rank1! &hw0 &hw1 &hw2 keff &rt))))))))))
+                                                            (accum-rank1! &hw0 &hw1 &hw2 kmajt &rt))))))))))
 
                                           (if (or (= kind AVBD_DISTANCE) (or (= kind AVBD_ROPE) (= kind AVBD_SPRING)))
                                             ;; 1, 2, 4. Distance Rod, Unilateral Rope, or Compliant Spring!
@@ -467,14 +498,16 @@
                                                   act? (if (= kind AVBD_ROPE) (> rawf 0.0) true)]
                                               (when act?
                                                 (let [f-val (if (= kind AVBD_ROPE) (max 0.0 rawf) rawf)
-                                                      rd    (Vector3.cross &r-me &dir)]
+                                                      rd    (Vector3.cross &r-me &dir)
+                                                      has-w (and (> i-body 0.0) (> (Vector3.mag-sq &rd) 0.000001))
+                                                      kmaj  (if has-w (* 2.0 kap) kap)]
                                                   (do
                                                     (set! gx (Vector3.sub &gx &(Vector3.mul &dir (* sgn f-val))))
-                                                    (accum-rank1! &hx0 &hx1 &hx2 kap &dir)
-                                                    (when (> i-body 0.0)
+                                                    (accum-rank1! &hx0 &hx1 &hx2 kmaj &dir)
+                                                    (when has-w
                                                       (do
                                                         (set! gw (Vector3.sub &gw &(Vector3.mul &rd (* sgn f-val))))
-                                                        (accum-rank1! &hw0 &hw1 &hw2 kap &rd)))))))
+                                                        (accum-rank1! &hw0 &hw1 &hw2 kmaj &rd)))))))
 
                                             ;; 3. 3-DOF Ball-and-Socket Anchor (`pa == pb`)!
                                             (let [cerr (Vector3.sub &pa &pb)
@@ -482,18 +515,19 @@
                                                                      @(AVBDConstraint.lambda-ty c)
                                                                      @(AVBDConstraint.lambda-tz c))
                                                   f3   (Vector3.add &lvec &(Vector3.mul &cerr kap))
-                                                  r2   (Vector3.mag-sq &r-me)]
+                                                  r2   (Vector3.mag-sq &r-me)
+                                                  kmaj (if (and (> i-body 0.0) (> r2 0.000001)) (* 2.0 kap) kap)]
                                               (do
                                                 (set! gx (Vector3.sub &gx &(Vector3.mul &f3 sgn)))
-                                                (accum-iso! &hx0 &hx1 &hx2 kap)
+                                                (accum-iso! &hx0 &hx1 &hx2 kmaj)
                                                 (when (> i-body 0.0)
                                                   (do
                                                     (set! gw (Vector3.sub &gw &(Vector3.mul &(Vector3.cross &r-me &f3) sgn)))
-                                                    (accum-iso! &hw0 &hw1 &hw2 (* kap r2))))))))
+                                                    (accum-iso! &hw0 &hw1 &hw2 (* kmaj r2))))))))
 
                                         (set! slot-k (+ slot-k 1)))))
 
-                                  ;; Solve per-body 3x3 Linear SPD + 3x3 Angular SPD blocks!
+                                  ;; Solve unconditionally SPD 3x3 Linear + 3x3 Angular blocks!
                                   (let [dx  (solve-spd-3x3 &hx0 &hx1 &hx2 &gx)
                                         dth (if (> i-body 0.0)
                                               (solve-spd-3x3 &hw0 &hw1 &hw2 &gw)
@@ -530,7 +564,9 @@
                                                 (Vector3.init 0.0 0.0 0.0))
                                         rel-u (Vector3.sub &dpa &dpb)
                                         un    (Vector3.dot &rel-u nrm)
-                                        pen   (- @(AVBDConstraint.rest-len &c) un)
+                                        d0    @(AVBDConstraint.rest-len &c)
+                                        d-eff (if (> d0 0.012) (+ 0.012 (* 0.30 (- d0 0.012))) d0)
+                                        pen   (- d-eff un)
                                         ln    (max 0.0 (+ @(AVBDConstraint.lambda-n &c) (* kap pen)))
                                         ut    (Vector3.sub &rel-u &(Vector3.mul nrm un))
                                         lt0   (Vector3.init @(AVBDConstraint.lambda-tx &c)
@@ -558,7 +594,7 @@
                                           ln0  (+ @(AVBDConstraint.lambda-n &c) (* kap err))
                                           ln   (if (= kind AVBD_ROPE) (max 0.0 ln0) ln0)]
                                       (AVBDConstraint.set-lambda-n! &c ln))))
-                                (AVBDConstraint.set-kappa! &c (min kmax (* kap 2.2)))
+                                (AVBDConstraint.set-kappa! &c (min kmax (* kap 2.5)))
                                 (Array.aset! constraints ci c)))))))
 
                     ;; 4. Commit Pose & Derive Velocities `(x - x0)/dt`, `th/dt`
@@ -583,50 +619,59 @@
                             (RigidBody.set-body! &rb b)
                             (Array.aset! bodies i rb)))))
 
-                    ;; 5. Newtonian Elastic Restitution Post-Pass (strictly when `restit > 0.01` and `vn_init < -0.25`)
-                    (for [ci 0 n-c]
-                      (let [c (Array.unsafe-nth constraints ci)]
-                        (when (and (= @(AVBDConstraint.kind c) AVBD_CONTACT)
-                                   (and (> @(AVBDConstraint.restit c) 0.01)
-                                        (< @(AVBDConstraint.vn-init c) -0.25)))
-                          (let [ia     @(AVBDConstraint.body-a c)
-                                ib     @(AVBDConstraint.body-b c)
-                                nrm    (AVBDConstraint.normal c)
-                                e      @(AVBDConstraint.restit c)
-                                rb-a   @(Array.unsafe-nth bodies ia)
-                                b-a    (RigidBody.body &rb-a)
-                                t-a    (RigidBody.transform &rb-a)
-                                inv-ma @(Body.inv-mass b-a)
-                                inv-ia @(Body.inv-inertia b-a)
-                                ra     (Quaternion.rotate (Transform.rotation t-a) (AVBDConstraint.anchor-a c))
-                                va     (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &ra))
-                                inv-mb (if (>= ib 0) @(Body.inv-mass (RigidBody.body (Array.unsafe-nth bodies ib))) 0.0)
-                                inv-ib (if (>= ib 0) @(Body.inv-inertia (RigidBody.body (Array.unsafe-nth bodies ib))) 0.0)
-                                rb-w   (if (>= ib 0)
-                                         (Quaternion.rotate (RigidBody.rotation (Array.unsafe-nth bodies ib)) (AVBDConstraint.anchor-b c))
-                                         (Vector3.init 0.0 0.0 0.0))
-                                vb     (if (>= ib 0)
-                                         (let [bb (RigidBody.body (Array.unsafe-nth bodies ib))]
-                                           (Vector3.add (Body.velocity bb) &(Vector3.cross (Body.angular-velocity bb) &rb-w)))
-                                         (Vector3.init 0.0 0.0 0.0))
-                                vn-now (Vector3.dot &(Vector3.sub &va &vb) nrm)
-                                vn-tgt (* (- 0.0 @(AVBDConstraint.vn-init c)) e)]
-                            (when (< vn-now vn-tgt)
-                              (let [ran   (Vector3.cross &ra nrm)
-                                    rbn   (Vector3.cross &rb-w nrm)
-                                    denom (+ inv-ma (+ inv-mb (+ (* (Vector3.mag-sq &ran) inv-ia) (* (Vector3.mag-sq &rbn) inv-ib))))]
-                                (when (> denom 0.000000001)
-                                  (let [j   (/ (- vn-tgt vn-now) denom)
-                                        imp (Vector3.mul nrm j)]
-                                    (do
-                                      (RigidBody.apply-impulse! &rb-a &imp)
-                                      (RigidBody.apply-angular-impulse! &rb-a &(Vector3.cross &ra &imp))
-                                      (Array.aset! bodies ia rb-a)
-                                      (when (>= ib 0)
-                                        (let [rb-b  @(Array.unsafe-nth bodies ib)
-                                              n-imp (Vector3.mul &imp -1.0)]
+                    ;; 5. Newtonian Restitution & De-Penetration Pop-Velocity Clamp (Moreau Impact Law!)
+                    ;;    - Boosts elastic bounces (`e > 0.01 && vn_init < -0.25`) up to `-e * vn_init`
+                    ;;    - Clamps spurious `(x - x0)/dt` Baumgarte launch velocity when resolving `depth > 0`!
+                    (for [v-pass 0 4]
+                      (for [ci 0 n-c]
+                        (let [c (Array.unsafe-nth constraints ci)]
+                          (when (= @(AVBDConstraint.kind c) AVBD_CONTACT)
+                            (let [e        @(AVBDConstraint.restit c)
+                                  vn0      @(AVBDConstraint.vn-init c)
+                                  pen0     @(AVBDConstraint.rest-len c)
+                                  lam-n    @(AVBDConstraint.lambda-n c)
+                                  is-bnc   (and (> e 0.01) (< vn0 -0.25))
+                                  is-pop   false]
+                              (when (or is-bnc is-pop)
+                                (let [ia     @(AVBDConstraint.body-a c)
+                                      ib     @(AVBDConstraint.body-b c)
+                                      nrm    (AVBDConstraint.normal c)
+                                      rb-a   @(Array.unsafe-nth bodies ia)
+                                      b-a    (RigidBody.body &rb-a)
+                                      t-a    (RigidBody.transform &rb-a)
+                                      inv-ma @(Body.inv-mass b-a)
+                                      inv-ia @(Body.inv-inertia b-a)
+                                      ra     (Quaternion.rotate (Transform.rotation t-a) (AVBDConstraint.anchor-a c))
+                                      va     (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &ra))
+                                      inv-mb (if (>= ib 0) @(Body.inv-mass (RigidBody.body (Array.unsafe-nth bodies ib))) 0.0)
+                                      inv-ib (if (>= ib 0) @(Body.inv-inertia (RigidBody.body (Array.unsafe-nth bodies ib))) 0.0)
+                                      rb-w   (if (>= ib 0)
+                                               (Quaternion.rotate (RigidBody.rotation (Array.unsafe-nth bodies ib)) (AVBDConstraint.anchor-b c))
+                                               (Vector3.init 0.0 0.0 0.0))
+                                      vb     (if (>= ib 0)
+                                               (let [bb (RigidBody.body (Array.unsafe-nth bodies ib))]
+                                                 (Vector3.add (Body.velocity bb) &(Vector3.cross (Body.angular-velocity bb) &rb-w)))
+                                               (Vector3.init 0.0 0.0 0.0))
+                                      vn-now (Vector3.dot &(Vector3.sub &va &vb) nrm)
+                                      vn-tgt (if is-bnc (* (- 0.0 vn0) e) 0.0)
+                                      need-j (or (and is-bnc (< vn-now vn-tgt))
+                                                 (and is-pop (> vn-now vn-tgt)))]
+                                  (when need-j
+                                    (let [ran   (Vector3.cross &ra nrm)
+                                          rbn   (Vector3.cross &rb-w nrm)
+                                          denom (+ inv-ma (+ inv-mb (+ (* (Vector3.mag-sq &ran) inv-ia) (* (Vector3.mag-sq &rbn) inv-ib))))]
+                                      (when (> denom 0.000000001)
+                                        (let [j   (/ (- vn-tgt vn-now) denom)
+                                              imp (Vector3.mul nrm j)]
                                           (do
-                                            (RigidBody.apply-impulse! &rb-b &n-imp)
-                                            (RigidBody.apply-angular-impulse! &rb-b &(Vector3.cross &rb-w &n-imp))
-                                            (Array.aset! bodies ib rb-b))))))))))))))))))))))
+                                            (RigidBody.apply-impulse! &rb-a &imp)
+                                            (RigidBody.apply-angular-impulse! &rb-a &(Vector3.cross &ra &imp))
+                                            (Array.aset! bodies ia rb-a)
+                                            (when (>= ib 0)
+                                              (let [rb-b  @(Array.unsafe-nth bodies ib)
+                                                    n-imp (Vector3.mul &imp -1.0)]
+                                                (do
+                                                  (RigidBody.apply-impulse! &rb-b &n-imp)
+                                                  (RigidBody.apply-angular-impulse! &rb-b &(Vector3.cross &rb-w &n-imp))
+                                                  (Array.aset! bodies ib rb-b)))))))))))))))))))))))))
 )

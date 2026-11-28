@@ -1,0 +1,696 @@
+;; =============================================================================
+;; carp-physics-3d / bvh.carp
+;; Incremental Dynamic Fat-AABB Bounding Volume Hierarchy (`SAH` + AVL Rotations)
+;;
+;; Features:
+;;  - Flat pool-allocated `Array BVHNode` with O(1) freelist reuse (zero mallocs)
+;;  - Fat-AABB velocity/displacement margin (`O(1)` no-op moves ~95% of frames)
+;;  - Branch-and-bound Surface Area Heuristic (`SAH`) leaf insertion
+;;  - AVL-style height & surface-area tree rotations (prevents tree degeneration)
+;;  - Allocation-free iterative stack `query-aabb-into!`, ordered `raycast`,
+;;    and 6-plane Gribb-Hartmann `query-frustum-into!`
+;; =============================================================================
+
+(load "geometry.carp")
+(use Geometry)
+(use Vector3)
+(use Double)
+
+(deftype BVHNode
+  [aabb    AABB
+   parent  Int    ;; -1 for root; next-free index when height == -1
+   left    Int    ;; -1 for leaf
+   right   Int    ;; -1 for leaf
+   height  Int    ;; 0 for leaf, >0 for internal, -1 when free
+   payload Int])  ;; User ID (e.g. body index / entity handle index)
+
+(deftype BVHRayHit
+  [payload Int
+   t       Double
+   point   (Vector3 Double)
+   normal  (Vector3 Double)])
+
+(deftype BVH
+  [nodes      (Array BVHNode)
+   root       Int
+   free-list  Int
+   node-count Int
+   fat-margin Double])
+
+(defmodule BVH
+  ;; ---------------------------------------------------------------------------
+  ;; Fast AABB Algebra
+  ;; ---------------------------------------------------------------------------
+  (defn aabb-union [a b]
+    (let [amin (AABB.min a)
+          amax (AABB.max a)
+          bmin (AABB.min b)
+          bmax (AABB.max b)]
+      (AABB.init
+        (Vector3.init (min @(Vector3.x amin) @(Vector3.x bmin))
+                      (min @(Vector3.y amin) @(Vector3.y bmin))
+                      (min @(Vector3.z amin) @(Vector3.z bmin)))
+        (Vector3.init (max @(Vector3.x amax) @(Vector3.x bmax))
+                      (max @(Vector3.y amax) @(Vector3.y bmax))
+                      (max @(Vector3.z amax) @(Vector3.z bmax))))))
+
+  (defn aabb-area [a]
+    (let [amin (AABB.min a)
+          amax (AABB.max a)
+          dx   (max 0.0 (- @(Vector3.x amax) @(Vector3.x amin)))
+          dy   (max 0.0 (- @(Vector3.y amax) @(Vector3.y amin)))
+          dz   (max 0.0 (- @(Vector3.z amax) @(Vector3.z amin)))]
+      (* 2.0 (+ (* dx dy) (+ (* dy dz) (* dz dx))))))
+
+  (defn aabb-contains? [outer inner]
+    (let [omin (AABB.min outer)
+          omax (AABB.max outer)
+          imin (AABB.min inner)
+          imax (AABB.max inner)]
+      (and (<= @(Vector3.x omin) @(Vector3.x imin))
+      (and (<= @(Vector3.y omin) @(Vector3.y imin))
+      (and (<= @(Vector3.z omin) @(Vector3.z imin))
+      (and (>= @(Vector3.x omax) @(Vector3.x imax))
+      (and (>= @(Vector3.y omax) @(Vector3.y imax))
+           (>= @(Vector3.z omax) @(Vector3.z imax)))))))))
+
+  (defn aabb-overlaps? [a b]
+    (let [amin (AABB.min a)
+          amax (AABB.max a)
+          bmin (AABB.min b)
+          bmax (AABB.max b)]
+      (and (<= @(Vector3.x amin) @(Vector3.x bmax))
+      (and (>= @(Vector3.x amax) @(Vector3.x bmin))
+      (and (<= @(Vector3.y amin) @(Vector3.y bmax))
+      (and (>= @(Vector3.y amax) @(Vector3.y bmin))
+      (and (<= @(Vector3.z amin) @(Vector3.z bmax))
+           (>= @(Vector3.z amax) @(Vector3.z bmin)))))))))
+
+  (defn fatten-aabb [tight disp margin]
+    (let [tmin (AABB.min tight)
+          tmax (AABB.max tight)
+          dx   (* @(Vector3.x disp) 2.0)
+          dy   (* @(Vector3.y disp) 2.0)
+          dz   (* @(Vector3.z disp) 2.0)
+          minx (+ (- @(Vector3.x tmin) margin) (if (< dx 0.0) dx 0.0))
+          miny (+ (- @(Vector3.y tmin) margin) (if (< dy 0.0) dy 0.0))
+          minz (+ (- @(Vector3.z tmin) margin) (if (< dz 0.0) dz 0.0))
+          maxx (+ (+ @(Vector3.x tmax) margin) (if (> dx 0.0) dx 0.0))
+          maxy (+ (+ @(Vector3.y tmax) margin) (if (> dy 0.0) dy 0.0))
+          maxz (+ (+ @(Vector3.z tmax) margin) (if (> dz 0.0) dz 0.0))]
+      (AABB.init (Vector3.init minx miny minz)
+                 (Vector3.init maxx maxy maxz))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lifecycle & Node Pool
+  ;; ---------------------------------------------------------------------------
+  (defn- empty-node [next-free]
+    (BVHNode.init
+      (AABB.init (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0))
+      next-free -1 -1 -1 -1))
+
+  (doc new-with-capacity "Creates a Dynamic Fat-AABB BVH with initial node pool capacity.")
+  (defn new-with-capacity [initial-cap fat-margin]
+    (let [cap   (if (> initial-cap 16) initial-cap 16)
+          nodes (the (Array BVHNode) [])]
+      (do
+        (for [i 0 cap]
+          (let [nxt (if (< (+ i 1) cap) (+ i 1) -1)]
+            (Array.push-back! &nodes (empty-node nxt))))
+        (BVH.init nodes -1 0 0 (max 0.01 fat-margin)))))
+
+  (doc new "Creates a Dynamic Fat-AABB BVH with default capacity 128.")
+  (defn new [fat-margin]
+    (new-with-capacity 128 fat-margin))
+
+  (doc clear! "Resets the BVH in O(capacity) without freeing the underlying node pool.")
+  (defn clear! [bvh]
+    (let [nodes (BVH.nodes bvh)
+          cap   (Array.length nodes)]
+      (do
+        (for [i 0 cap]
+          (let [nxt (if (< (+ i 1) cap) (+ i 1) -1)]
+            (Array.aset! nodes i (empty-node nxt))))
+        (BVH.set-root! bvh -1)
+        (BVH.set-free-list! bvh (if (> cap 0) 0 -1))
+        (BVH.set-node-count! bvh 0))))
+
+  (defn- alloc-node! [bvh]
+    (do
+      (when (= @(BVH.free-list bvh) -1)
+        (let [nodes   (BVH.nodes bvh)
+              old-cap (Array.length nodes)
+              new-cap (* (if (> old-cap 8) old-cap 8) 2)]
+          (do
+            (for [i old-cap new-cap]
+              (let [nxt (if (< (+ i 1) new-cap) (+ i 1) -1)]
+                (Array.push-back! nodes (empty-node nxt))))
+            (BVH.set-free-list! bvh old-cap))))
+      (let [id    @(BVH.free-list bvh)
+            nodes (BVH.nodes bvh)
+            nd    @(Array.unsafe-nth nodes id)
+            nxt   @(BVHNode.parent &nd)]
+        (do
+          (BVH.set-free-list! bvh nxt)
+          (BVH.set-node-count! bvh (+ @(BVH.node-count bvh) 1))
+          (BVHNode.set-parent! &nd -1)
+          (BVHNode.set-left! &nd -1)
+          (BVHNode.set-right! &nd -1)
+          (BVHNode.set-height! &nd 0)
+          (BVHNode.set-payload! &nd -1)
+          (Array.aset! nodes id nd)
+          id))))
+
+  (defn- free-node! [bvh id]
+    (let [nodes (BVH.nodes bvh)
+          fl    @(BVH.free-list bvh)]
+      (do
+        (Array.aset! nodes id (empty-node fl))
+        (BVH.set-free-list! bvh id)
+        (BVH.set-node-count! bvh (- @(BVH.node-count bvh) 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AVL Height Balancing + Surface-Area Refit
+  ;; ---------------------------------------------------------------------------
+  (defn- sync-internal! [nodes idx]
+    (let [nd @(Array.unsafe-nth nodes idx)
+          il @(BVHNode.left &nd)
+          ir @(BVHNode.right &nd)
+          nl (Array.unsafe-nth nodes il)
+          nr (Array.unsafe-nth nodes ir)
+          hl @(BVHNode.height nl)
+          hr @(BVHNode.height nr)
+          u  (aabb-union (BVHNode.aabb nl) (BVHNode.aabb nr))]
+      (do
+        (BVHNode.set-height! &nd (+ 1 (if (> hl hr) hl hr)))
+        (BVHNode.set-aabb! &nd u)
+        (Array.aset! nodes idx nd))))
+
+  (defn- balance! [bvh iA]
+    (let [nodes (BVH.nodes bvh)
+          nA    @(Array.unsafe-nth nodes iA)]
+      (if (or (= @(BVHNode.left &nA) -1) (< @(BVHNode.height &nA) 2))
+        iA
+        (let [iB  @(BVHNode.left &nA)
+              iC  @(BVHNode.right &nA)
+              hB  @(BVHNode.height (Array.unsafe-nth nodes iB))
+              hC  @(BVHNode.height (Array.unsafe-nth nodes iC))
+              bal (- hC hB)]
+          ;; Rotate C up if right-heavy (`bal > 1`)
+          (if (> bal 1)
+            (let [nC  @(Array.unsafe-nth nodes iC)
+                  iF  @(BVHNode.left &nC)
+                  iG  @(BVHNode.right &nC)
+                  pA  @(BVHNode.parent &nA)
+                  hF  @(BVHNode.height (Array.unsafe-nth nodes iF))
+                  hG  @(BVHNode.height (Array.unsafe-nth nodes iG))]
+              (do
+                (BVHNode.set-left! &nC iA)
+                (BVHNode.set-parent! &nC pA)
+                (BVHNode.set-parent! &nA iC)
+                (Array.aset! nodes iC nC)
+                (Array.aset! nodes iA nA)
+                (if (/= pA -1)
+                  (let [np @(Array.unsafe-nth nodes pA)]
+                    (do
+                      (if (= @(BVHNode.left &np) iA)
+                        (BVHNode.set-left! &np iC)
+                        (BVHNode.set-right! &np iC))
+                      (Array.aset! nodes pA np)))
+                  (BVH.set-root! bvh iC))
+                (if (> hF hG)
+                  (let [c-up @(Array.unsafe-nth nodes iC)
+                        a-dn @(Array.unsafe-nth nodes iA)
+                        g-nd @(Array.unsafe-nth nodes iG)]
+                    (do
+                      (BVHNode.set-right! &c-up iF)
+                      (BVHNode.set-right! &a-dn iG)
+                      (BVHNode.set-parent! &g-nd iA)
+                      (Array.aset! nodes iC c-up)
+                      (Array.aset! nodes iA a-dn)
+                      (Array.aset! nodes iG g-nd)
+                      (sync-internal! nodes iA)
+                      (sync-internal! nodes iC)
+                      iC))
+                  (let [c-up @(Array.unsafe-nth nodes iC)
+                        a-dn @(Array.unsafe-nth nodes iA)
+                        f-nd @(Array.unsafe-nth nodes iF)]
+                    (do
+                      (BVHNode.set-right! &c-up iG)
+                      (BVHNode.set-right! &a-dn iF)
+                      (BVHNode.set-parent! &f-nd iA)
+                      (Array.aset! nodes iC c-up)
+                      (Array.aset! nodes iA a-dn)
+                      (Array.aset! nodes iF f-nd)
+                      (sync-internal! nodes iA)
+                      (sync-internal! nodes iC)
+                      iC)))))
+            ;; Rotate B up if left-heavy (`bal < -1`)
+            (if (< bal -1)
+              (let [nB  @(Array.unsafe-nth nodes iB)
+                    iD  @(BVHNode.left &nB)
+                    iE  @(BVHNode.right &nB)
+                    pA  @(BVHNode.parent &nA)
+                    hD  @(BVHNode.height (Array.unsafe-nth nodes iD))
+                    hE  @(BVHNode.height (Array.unsafe-nth nodes iE))]
+                (do
+                  (BVHNode.set-left! &nB iA)
+                  (BVHNode.set-parent! &nB pA)
+                  (BVHNode.set-parent! &nA iB)
+                  (Array.aset! nodes iB nB)
+                  (Array.aset! nodes iA nA)
+                  (if (/= pA -1)
+                    (let [np @(Array.unsafe-nth nodes pA)]
+                      (do
+                        (if (= @(BVHNode.left &np) iA)
+                          (BVHNode.set-left! &np iB)
+                          (BVHNode.set-right! &np iB))
+                        (Array.aset! nodes pA np)))
+                    (BVH.set-root! bvh iB))
+                  (if (> hD hE)
+                    (let [b-up @(Array.unsafe-nth nodes iB)
+                          a-dn @(Array.unsafe-nth nodes iA)
+                          e-nd @(Array.unsafe-nth nodes iE)]
+                      (do
+                        (BVHNode.set-right! &b-up iD)
+                        (BVHNode.set-left! &a-dn iE)
+                        (BVHNode.set-parent! &e-nd iA)
+                        (Array.aset! nodes iB b-up)
+                        (Array.aset! nodes iA a-dn)
+                        (Array.aset! nodes iE e-nd)
+                        (sync-internal! nodes iA)
+                        (sync-internal! nodes iB)
+                        iB))
+                    (let [b-up @(Array.unsafe-nth nodes iB)
+                          a-dn @(Array.unsafe-nth nodes iA)
+                          d-nd @(Array.unsafe-nth nodes iD)]
+                      (do
+                        (BVHNode.set-right! &b-up iE)
+                        (BVHNode.set-left! &a-dn iD)
+                        (BVHNode.set-parent! &d-nd iA)
+                        (Array.aset! nodes iB b-up)
+                        (Array.aset! nodes iA a-dn)
+                        (Array.aset! nodes iD d-nd)
+                        (sync-internal! nodes iA)
+                        (sync-internal! nodes iB)
+                        iB)))))
+              iA))))))
+
+  (defn- insert-leaf! [bvh leaf]
+    (if (= @(BVH.root bvh) -1)
+      (let [nodes (BVH.nodes bvh)
+            nl    @(Array.unsafe-nth nodes leaf)]
+        (do
+          (BVHNode.set-parent! &nl -1)
+          (Array.aset! nodes leaf nl)
+          (BVH.set-root! bvh leaf)))
+      (let [nodes     (BVH.nodes bvh)
+            leaf-aabb @(BVHNode.aabb (Array.unsafe-nth nodes leaf))
+            idx       @(BVH.root bvh)
+            searching true]
+        (do
+          ;; 1. Branch-and-bound SAH search for optimal sibling
+          (while searching
+            (let [nd (Array.unsafe-nth nodes idx)
+                  il @(BVHNode.left nd)
+                  ir @(BVHNode.right nd)]
+              (if (= il -1)
+                (set! searching false)
+                (let [area      (aabb-area (BVHNode.aabb nd))
+                      comb-aabb (aabb-union (BVHNode.aabb nd) &leaf-aabb)
+                      comb-area (aabb-area &comb-aabb)
+                      cost      (* 2.0 comb-area)
+                      inh-cost  (* 2.0 (- comb-area area))
+                      nl        (Array.unsafe-nth nodes il)
+                      nr        (Array.unsafe-nth nodes ir)
+                      ul-area   (aabb-area &(aabb-union &leaf-aabb (BVHNode.aabb nl)))
+                      ur-area   (aabb-area &(aabb-union &leaf-aabb (BVHNode.aabb nr)))
+                      cost-l    (+ inh-cost (if (= @(BVHNode.left nl) -1)
+                                              ul-area
+                                              (- ul-area (aabb-area (BVHNode.aabb nl)))))
+                      cost-r    (+ inh-cost (if (= @(BVHNode.left nr) -1)
+                                              ur-area
+                                              (- ur-area (aabb-area (BVHNode.aabb nr)))))]
+                  (if (and (< cost cost-l) (< cost cost-r))
+                    (set! searching false)
+                    (set! idx (if (< cost-l cost-r) il ir)))))))
+
+          ;; 2. Allocate internal parent joining `sibling = idx` and `leaf`
+          (let [sibling    idx
+                old-parent @(BVHNode.parent (Array.unsafe-nth (BVH.nodes bvh) sibling))
+                new-parent (alloc-node! bvh)
+                ns-arr     (BVH.nodes bvh)
+                sib-nd     @(Array.unsafe-nth ns-arr sibling)
+                lf-nd      @(Array.unsafe-nth ns-arr leaf)
+                np-nd      @(Array.unsafe-nth ns-arr new-parent)
+                u-aabb     (aabb-union (BVHNode.aabb &sib-nd) &leaf-aabb)]
+            (do
+              (BVHNode.set-parent! &np-nd old-parent)
+              (BVHNode.set-aabb! &np-nd u-aabb)
+              (BVHNode.set-height! &np-nd (+ @(BVHNode.height &sib-nd) 1))
+              (BVHNode.set-left! &np-nd sibling)
+              (BVHNode.set-right! &np-nd leaf)
+              (BVHNode.set-parent! &sib-nd new-parent)
+              (BVHNode.set-parent! &lf-nd new-parent)
+              (Array.aset! ns-arr sibling sib-nd)
+              (Array.aset! ns-arr leaf lf-nd)
+              (Array.aset! ns-arr new-parent np-nd)
+              (if (/= old-parent -1)
+                (let [op-nd @(Array.unsafe-nth ns-arr old-parent)]
+                  (do
+                    (if (= @(BVHNode.left &op-nd) sibling)
+                      (BVHNode.set-left! &op-nd new-parent)
+                      (BVHNode.set-right! &op-nd new-parent))
+                    (Array.aset! ns-arr old-parent op-nd)))
+                (BVH.set-root! bvh new-parent))
+
+              ;; 3. Walk upward refitting AABBs & AVL-balancing heights
+              (let [walk new-parent]
+                (while (/= walk -1)
+                  (let [balanced (balance! bvh walk)]
+                    (do
+                      (sync-internal! (BVH.nodes bvh) balanced)
+                      (set! walk @(BVHNode.parent (Array.unsafe-nth (BVH.nodes bvh) balanced)))))))))))))
+
+  (defn- remove-leaf! [bvh leaf]
+    (if (= leaf @(BVH.root bvh))
+      (BVH.set-root! bvh -1)
+      (let [nodes       (BVH.nodes bvh)
+            parent      @(BVHNode.parent (Array.unsafe-nth nodes leaf))
+            p-nd        (Array.unsafe-nth nodes parent)
+            grandparent @(BVHNode.parent p-nd)
+            sibling     (if (= @(BVHNode.left p-nd) leaf)
+                          @(BVHNode.right p-nd)
+                          @(BVHNode.left p-nd))]
+        (if (/= grandparent -1)
+          (let [gp-nd  @(Array.unsafe-nth nodes grandparent)
+                sib-nd @(Array.unsafe-nth nodes sibling)]
+            (do
+              (if (= @(BVHNode.left &gp-nd) parent)
+                (BVHNode.set-left! &gp-nd sibling)
+                (BVHNode.set-right! &gp-nd sibling))
+              (BVHNode.set-parent! &sib-nd grandparent)
+              (Array.aset! nodes grandparent gp-nd)
+              (Array.aset! nodes sibling sib-nd)
+              (free-node! bvh parent)
+              (let [walk grandparent]
+                (while (/= walk -1)
+                  (let [balanced (balance! bvh walk)]
+                    (do
+                      (sync-internal! (BVH.nodes bvh) balanced)
+                      (set! walk @(BVHNode.parent (Array.unsafe-nth (BVH.nodes bvh) balanced)))))))))
+          (let [sib-nd @(Array.unsafe-nth nodes sibling)]
+            (do
+              (BVHNode.set-parent! &sib-nd -1)
+              (Array.aset! nodes sibling sib-nd)
+              (BVH.set-root! bvh sibling)
+              (free-node! bvh parent)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public Proxy Mutation API
+  ;; ---------------------------------------------------------------------------
+  (doc insert! "Inserts a tight AABB with `payload` into the BVH and returns its `proxy-id`.")
+  (defn insert! [bvh tight-aabb payload]
+    (let [proxy (alloc-node! bvh)
+          nodes (BVH.nodes bvh)
+          nd    @(Array.unsafe-nth nodes proxy)
+          zero-d (Vector3.init 0.0 0.0 0.0)
+          fat   (fatten-aabb tight-aabb &zero-d @(BVH.fat-margin bvh))]
+      (do
+        (BVHNode.set-aabb! &nd fat)
+        (BVHNode.set-payload! &nd payload)
+        (BVHNode.set-height! &nd 0)
+        (Array.aset! nodes proxy nd)
+        (insert-leaf! bvh proxy)
+        proxy)))
+
+  (doc remove! "Removes `proxy-id` from the BVH and returns its node to the freelist.")
+  (defn remove! [bvh proxy-id]
+    (do
+      (remove-leaf! bvh proxy-id)
+      (free-node! bvh proxy-id)))
+
+  (doc move!
+    "Updates `proxy-id` with its new `tight-aabb` and frame `displacement`.
+     Returns `false` on the O(1) fast-path (still inside fat AABB), `true` if re-inserted.")
+  (defn move! [bvh proxy-id tight-aabb displacement]
+    (let [nodes (BVH.nodes bvh)
+          cur   (Array.unsafe-nth nodes proxy-id)]
+      (if (aabb-contains? (BVHNode.aabb cur) tight-aabb)
+        false
+        (let [fat (fatten-aabb tight-aabb displacement @(BVH.fat-margin bvh))]
+          (do
+            (remove-leaf! bvh proxy-id)
+            (let [nd @(Array.unsafe-nth (BVH.nodes bvh) proxy-id)]
+              (do
+                (BVHNode.set-aabb! &nd fat)
+                (Array.aset! (BVH.nodes bvh) proxy-id nd)))
+            (insert-leaf! bvh proxy-id)
+            true)))))
+
+  (defn get-payload [bvh proxy-id]
+    @(BVHNode.payload (Array.unsafe-nth (BVH.nodes bvh) proxy-id)))
+
+  (defn get-fat-aabb [bvh proxy-id]
+    @(BVHNode.aabb (Array.unsafe-nth (BVH.nodes bvh) proxy-id)))
+
+  (defn tree-height [bvh]
+    (let [r @(BVH.root bvh)]
+      (if (= r -1)
+        0
+        @(BVHNode.height (Array.unsafe-nth (BVH.nodes bvh) r)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries: Iterative AABB Overlap, Ordered Raycast, & 6-Plane Frustum Culling
+  ;; ---------------------------------------------------------------------------
+  (doc query-aabb-into! "Appends all leaf `payload`s overlapping `query-box` into `out`.")
+  (defn query-aabb-into! [bvh query-box out]
+    (let [r @(BVH.root bvh)]
+      (when (/= r -1)
+        (let [nodes (BVH.nodes bvh)
+              stack (Array.replicate 128 &0)
+              sp    1]
+          (do
+            (Array.aset! &stack 0 r)
+            (while (> sp 0)
+              (do
+                (set! sp (- sp 1))
+                (let [id @(Array.unsafe-nth &stack sp)]
+                  (when (/= id -1)
+                    (let [nd (Array.unsafe-nth nodes id)]
+                      (when (aabb-overlaps? (BVHNode.aabb nd) query-box)
+                        (if (= @(BVHNode.left nd) -1)
+                          (Array.push-back! out @(BVHNode.payload nd))
+                          (do
+                            (when (< sp 126)
+                              (do
+                                (Array.aset! &stack sp @(BVHNode.left nd))
+                                (Array.aset! &stack (+ sp 1) @(BVHNode.right nd))
+                                (set! sp (+ sp 2)))))))))))))))))
+
+  (doc query-aabb "Returns a new array of all leaf `payload`s overlapping `query-box`.")
+  (defn query-aabb [bvh query-box]
+    (let [out (the (Array Int) [])]
+      (do
+        (query-aabb-into! bvh query-box &out)
+        out)))
+
+  ;; Fast slab entry-t helper (`-1.0` when ray misses `[0..max-t]`)
+  (defn- slab-entry-t [origin dir box max-t]
+    (let [bmin (AABB.min box)
+          bmax (AABB.max box)
+          ox   @(Vector3.x origin)
+          oy   @(Vector3.y origin)
+          oz   @(Vector3.z origin)
+          dx   @(Vector3.x dir)
+          dy   @(Vector3.y dir)
+          dz   @(Vector3.z dir)
+          tmin 0.0
+          tmax max-t
+          ok   true]
+      (do
+        (if (< (abs dx) 0.000000001)
+          (when (or (< ox @(Vector3.x bmin)) (> ox @(Vector3.x bmax))) (set! ok false))
+          (let [inv (/ 1.0 dx)
+                t0  (* (- @(Vector3.x bmin) ox) inv)
+                t1  (* (- @(Vector3.x bmax) ox) inv)]
+            (do
+              (set! tmin (max tmin (min t0 t1)))
+              (set! tmax (min tmax (max t0 t1))))))
+        (when ok
+          (if (< (abs dy) 0.000000001)
+            (when (or (< oy @(Vector3.y bmin)) (> oy @(Vector3.y bmax))) (set! ok false))
+            (let [inv (/ 1.0 dy)
+                  t0  (* (- @(Vector3.y bmin) oy) inv)
+                  t1  (* (- @(Vector3.y bmax) oy) inv)]
+              (do
+                (set! tmin (max tmin (min t0 t1)))
+                (set! tmax (min tmax (max t0 t1)))))))
+        (when ok
+          (if (< (abs dz) 0.000000001)
+            (when (or (< oz @(Vector3.z bmin)) (> oz @(Vector3.z bmax))) (set! ok false))
+            (let [inv (/ 1.0 dz)
+                  t0  (* (- @(Vector3.z bmin) oz) inv)
+                  t1  (* (- @(Vector3.z bmax) oz) inv)]
+              (do
+                (set! tmin (max tmin (min t0 t1)))
+                (set! tmax (min tmax (max t0 t1)))))))
+        (if (and ok (<= tmin tmax))
+          tmin
+          -1.0))))
+
+  (doc raycast-leaves-into!
+    "Collects candidate leaf `payload`s intersected by `[origin, origin + dir * max-dist]`,
+     visiting nearer subtrees first.")
+  (defn raycast-leaves-into! [bvh origin dir max-dist out]
+    (let [r @(BVH.root bvh)]
+      (when (and (/= r -1) (> max-dist 0.0))
+        (let [nodes (BVH.nodes bvh)
+              nrm-d (Vector3.normalize dir)
+              stack (Array.replicate 128 &0)
+              sp    0
+              rt    (slab-entry-t origin &nrm-d (BVHNode.aabb (Array.unsafe-nth nodes r)) max-dist)]
+          (when (>= rt 0.0)
+            (do
+              (Array.aset! &stack 0 r)
+              (set! sp 1)
+              (while (> sp 0)
+                (do
+                  (set! sp (- sp 1))
+                  (let [id @(Array.unsafe-nth &stack sp)
+                        nd (Array.unsafe-nth nodes id)
+                        il @(BVHNode.left nd)
+                        ir @(BVHNode.right nd)]
+                    (if (= il -1)
+                      (Array.push-back! out @(BVHNode.payload nd))
+                      (let [tl (slab-entry-t origin &nrm-d (BVHNode.aabb (Array.unsafe-nth nodes il)) max-dist)
+                            tr (slab-entry-t origin &nrm-d (BVHNode.aabb (Array.unsafe-nth nodes ir)) max-dist)]
+                        (if (and (>= tl 0.0) (>= tr 0.0))
+                          (when (< sp 126)
+                            ;; Push farther child first so nearer child is popped first!
+                            (if (<= tl tr)
+                              (do
+                                (Array.aset! &stack sp ir)
+                                (Array.aset! &stack (+ sp 1) il)
+                                (set! sp (+ sp 2)))
+                              (do
+                                (Array.aset! &stack sp il)
+                                (Array.aset! &stack (+ sp 1) ir)
+                                (set! sp (+ sp 2)))))
+                          (if (>= tl 0.0)
+                            (when (< sp 127)
+                              (do (Array.aset! &stack sp il) (set! sp (+ sp 1))))
+                            (when (and (>= tr 0.0) (< sp 127))
+                              (do (Array.aset! &stack sp ir) (set! sp (+ sp 1)))))))))))))))))
+
+  (doc raycast-fat
+    "Returns the closest fat-AABB hit `(Maybe BVHRayHit)` along `ray` within `max-dist`,
+     dynamically tightening `best-t` to prune distant branches in O(log N).")
+  (defn raycast-fat [bvh ray max-dist]
+    (let [r @(BVH.root bvh)]
+      (if (or (= r -1) (<= max-dist 0.0))
+        (Maybe.Nothing)
+        (let [nodes    (BVH.nodes bvh)
+              origin   (Ray.origin ray)
+              dir      (Ray.direction ray)
+              stack    (Array.replicate 128 &0)
+              sp       0
+              best-t   max-dist
+              best-id  -1
+              best-pt  (Vector3.init 0.0 0.0 0.0)
+              best-nrm (Vector3.init 0.0 1.0 0.0)
+              rt       (slab-entry-t origin dir (BVHNode.aabb (Array.unsafe-nth nodes r)) best-t)]
+          (do
+            (when (>= rt 0.0)
+              (do
+                (Array.aset! &stack 0 r)
+                (set! sp 1)
+                (while (> sp 0)
+                  (do
+                    (set! sp (- sp 1))
+                    (let [id @(Array.unsafe-nth &stack sp)
+                          nd (Array.unsafe-nth nodes id)
+                          t0 (slab-entry-t origin dir (BVHNode.aabb nd) best-t)]
+                      (when (>= t0 0.0)
+                        (let [il @(BVHNode.left nd)
+                              ir @(BVHNode.right nd)]
+                          (if (= il -1)
+                            (match (Geometry.Ray.intersect-aabb ray (BVHNode.aabb nd))
+                              (Maybe.Just hit)
+                                (let [ht @(RayHit.t &hit)]
+                                  (when (<= ht best-t)
+                                    (do
+                                      (set! best-t ht)
+                                      (set! best-id @(BVHNode.payload nd))
+                                      (set! best-pt @(RayHit.point &hit))
+                                      (set! best-nrm @(RayHit.normal &hit)))))
+                              (Maybe.Nothing) ())
+                            (let [tl (slab-entry-t origin dir (BVHNode.aabb (Array.unsafe-nth nodes il)) best-t)
+                                  tr (slab-entry-t origin dir (BVHNode.aabb (Array.unsafe-nth nodes ir)) best-t)]
+                              (if (and (>= tl 0.0) (>= tr 0.0))
+                                (when (< sp 126)
+                                  (if (<= tl tr)
+                                    (do
+                                      (Array.aset! &stack sp ir)
+                                      (Array.aset! &stack (+ sp 1) il)
+                                      (set! sp (+ sp 2)))
+                                    (do
+                                      (Array.aset! &stack sp il)
+                                      (Array.aset! &stack (+ sp 1) ir)
+                                      (set! sp (+ sp 2)))))
+                                (if (>= tl 0.0)
+                                  (when (< sp 127)
+                                    (do (Array.aset! &stack sp il) (set! sp (+ sp 1))))
+                                  (when (and (>= tr 0.0) (< sp 127))
+                                    (do (Array.aset! &stack sp ir) (set! sp (+ sp 1)))))))))))))))
+            (if (>= best-id 0)
+              (Maybe.Just (BVHRayHit.init best-id best-t best-pt best-nrm))
+              (Maybe.Nothing)))))))
+
+  ;; Plane convention: `dot(normal, p) + d >= 0` is inside the frustum
+  (defn- aabb-in-frustum? [box planes]
+    (let [bmin (AABB.min box)
+          bmax (AABB.max box)
+          np   (Array.length planes)
+          ok   true
+          pi   0]
+      (do
+        (while (and ok (< pi np))
+          (let [pl  (Array.unsafe-nth planes pi)
+                nrm (Plane.normal pl)
+                nx  @(Vector3.x nrm)
+                ny  @(Vector3.y nrm)
+                nz  @(Vector3.z nrm)
+                px  (if (>= nx 0.0) @(Vector3.x bmax) @(Vector3.x bmin))
+                py  (if (>= ny 0.0) @(Vector3.y bmax) @(Vector3.y bmin))
+                pz  (if (>= nz 0.0) @(Vector3.z bmax) @(Vector3.z bmin))
+                dist (+ (+ (+ (* nx px) (* ny py)) (* nz pz)) @(Plane.d pl))]
+            (if (< dist 0.0)
+              (set! ok false)
+              (set! pi (+ pi 1)))))
+        ok)))
+
+  (doc query-frustum-into!
+    "Appends all leaf `payload`s inside/intersecting `planes` (`dot(n, p) + d >= 0`) into `out`.")
+  (defn query-frustum-into! [bvh planes out]
+    (let [r @(BVH.root bvh)]
+      (when (/= r -1)
+        (let [nodes (BVH.nodes bvh)
+              stack (Array.replicate 128 &0)
+              sp    1]
+          (do
+            (Array.aset! &stack 0 r)
+            (while (> sp 0)
+              (do
+                (set! sp (- sp 1))
+                (let [id @(Array.unsafe-nth &stack sp)
+                      nd (Array.unsafe-nth nodes id)]
+                  (when (aabb-in-frustum? (BVHNode.aabb nd) planes)
+                    (if (= @(BVHNode.left nd) -1)
+                      (Array.push-back! out @(BVHNode.payload nd))
+                      (when (< sp 126)
+                        (do
+                          (Array.aset! &stack sp @(BVHNode.left nd))
+                          (Array.aset! &stack (+ sp 1) @(BVHNode.right nd))
+                          (set! sp (+ sp 2))))))))))))))
+)

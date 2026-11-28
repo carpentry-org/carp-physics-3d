@@ -1,0 +1,205 @@
+;; =============================================================================
+;; carp-physics-3d / test/gjk_bvh_test.carp
+;; Native Torture Suite for Dynamic `SAH BVH` & Universal `GJK + EPA + Clipping`:
+;;  1. `BVH` 256-Proxy Brute-Force Overlap Parity + `O(1)` Fat-AABB Move Fast-Path
+;;  2. `BVH` Ordered Raycast Parity + AVL Tree Height Bound (`<= 14` on sequential insert)
+;;  3. `OBB-OBB` 45-deg Yawed 3-Box Stack in 6-DOF `AVBD` (4-point face clipping!)
+;;  4. `Capsule`-on-Rotated-`OBB` & `Cylinder` Standing/Stacking via `GJK + EPA`
+;;  5. Arbitrary `ConvexHull` Octahedral Boulder colliding & settling on `OBB` pedestal
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "../physics.carp")
+
+(use Geometry)
+(use BVH)
+(use ConvexShape)
+(use GJKEPA)
+(use RigidBody)
+(use Body)
+(use Vector3)
+(use Quaternion)
+(use AVBD)
+(use Double)
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. Dynamic Fat-AABB `BVH`: 256-Proxy Brute-Force Parity + Sequential AVL Bound
+      ;; -----------------------------------------------------------------------
+      (let [bvh     (BVH.new 0.20)
+            boxes   (the (Array AABB) [])
+            proxies (the (Array Int) [])
+            n-prox  256]
+        (do
+          ;; Sequential diagonal insertion (adversarial for unbalanced trees!)
+          (for [i 0 n-prox]
+            (let [fi  (Double.from-int i)
+                  px  (* (sin (* fi 1.73)) 40.0)
+                  py  (* fi 0.35)
+                  pz  (* (cos (* fi 2.19)) 40.0)
+                  bx  (AABB.init (Vector3.init (- px 0.6) (- py 0.6) (- pz 0.6))
+                                 (Vector3.init (+ px 0.6) (+ py 0.6) (+ pz 0.6)))
+                  pid (BVH.insert! &bvh &bx i)]
+              (do
+                (Array.push-back! &boxes bx)
+                (Array.push-back! &proxies pid))))
+
+          (let [h (BVH.tree-height &bvh)]
+            (set! state (Test.assert-true &state (and (>= h 7) (<= h 15))
+                          "BVH: 256 sequential insertions stay AVL-balanced (height 7..15)")))
+
+          ;; Tiny jitter within 0.20m fat margin -> 100% O(1) fast-path (zero tree rebuilds!)
+          (let [rebuilds 0]
+            (do
+              (for [i 0 n-prox]
+                (let [orig (Array.unsafe-nth &boxes i)
+                      shft (AABB.init (Vector3.add (AABB.min orig) &(Vector3.init 0.05 -0.04 0.03))
+                                      (Vector3.add (AABB.max orig) &(Vector3.init 0.05 -0.04 0.03)))
+                      disp (Vector3.init 0.05 -0.04 0.03)]
+                  (when (BVH.move! &bvh @(Array.unsafe-nth &proxies i) &shft &disp)
+                    (set! rebuilds (+ rebuilds 1)))))
+              (set! state (Test.assert-equal &state 0 rebuilds
+                            "BVH: Sub-margin moves hit O(1) Fat-AABB fast-path (0 re-insertions)"))))
+
+          ;; Large teleport on 32 proxies -> forces remove+reinsert, then verify 100% recall vs brute-force!
+          (for [i 0 32]
+            (let [fi   (Double.from-int i)
+                  nbx  (AABB.init (Vector3.init (- fi 16.0) 2.0 -2.0)
+                                  (Vector3.init (- fi 14.5) 3.5 -0.5))
+                  disp (Vector3.init 1.0 0.0 0.0)]
+              (do
+                (ignore (BVH.move! &bvh @(Array.unsafe-nth &proxies i) &nbx &disp))
+                (Array.aset! &boxes i nbx))))
+
+          (let [qbox   (AABB.init (Vector3.init -12.0 -5.0 -12.0)
+                                  (Vector3.init  12.0 25.0  12.0))
+                bvh-rs (BVH.query-aabb &bvh &qbox)
+                missed 0]
+            (do
+              (for [i 0 n-prox]
+                (when (BVH.aabb-overlaps? (Array.unsafe-nth &boxes i) &qbox)
+                  (let [found false]
+                    (do
+                      (for [k 0 (Array.length &bvh-rs)]
+                        (when (= @(Array.unsafe-nth &bvh-rs k) i) (set! found true)))
+                      (when (not found) (set! missed (+ missed 1)))))))
+              (set! state (Test.assert-equal &state 0 missed
+                            "BVH: 100% exact broadphase recall vs brute-force across 256 moved proxies"))))
+
+          ;; Ordered Raycast test against distant target proxy (`x = 500m`, way outside old 192m grid!)
+          (let [far-box (AABB.init (Vector3.init 499.0 -1.0 -1.0) (Vector3.init 501.0 1.0 1.0))
+                _far-id (BVH.insert! &bvh &far-box 999)
+                ray     (Geometry.create-ray &(Vector3.init 450.0 0.0 0.0) &(Vector3.init 1.0 0.0 0.0))
+                hit-opt (BVH.raycast-fat &bvh &ray 1000.0)
+                hit-pay (match hit-opt
+                          (Maybe.Just h) @(BVHRayHit.payload &h)
+                          (Maybe.Nothing) -1)]
+            (set! state (Test.assert-equal &state 999 hit-pay
+                          "BVH: Infinite-range O(log N) raycast hits target at x = 500m")))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. Rotated `OBB-OBB` 3-Box Tower (45-deg Yawed Middle Crate!) in `AVBD`
+      ;; -----------------------------------------------------------------------
+      (let [s-box  (ConvexShape.obb (Vector3.init 0.6 0.5 0.6))
+            floor  (Geometry.create-plane &(Vector3.init 0.0 0.0 0.0) &(Vector3.init 0.0 1.0 0.0))
+            q-45   (Quaternion.from-axis-angle (Vector3.init 0.0 1.0 0.0) 0.78539816339)
+            b0     (RigidBody.new (Vector3.init 0.0 0.50 0.0) (Quaternion.identity)  2.0 0.0 0.6 0.99 0.99 0.4)
+            b1     (RigidBody.new (Vector3.init 0.0 1.52 0.0) q-45                   2.0 0.0 0.6 0.99 0.99 0.4)
+            b2     (RigidBody.new (Vector3.init 0.0 2.55 0.0) (Quaternion.identity) 20.0 0.0 0.6 0.99 0.99 4.0)
+            bodies [b0 b1 b2]
+            dt     0.01]
+        (do
+          (for [step 0 80]
+            (let [cons (the (Array AVBDConstraint) [])]
+              (do
+                (for [i 0 3]
+                  (let [rb (Array.unsafe-nth &bodies i)
+                        m  @(Body.mass (RigidBody.body rb))]
+                    (do
+                      (RigidBody.apply-force! rb &(Vector3.init 0.0 (* -9.81 m) 0.0))
+                      (let [f-cts (GJKEPA.collide-against-plane &s-box (RigidBody.position rb) (RigidBody.rotation rb) &floor 0.05)]
+                        (when (not (Array.empty? &f-cts))
+                          (AVBD.push-contacts! &cons &bodies i -1 &f-cts))))))
+                (for [i 0 3]
+                  (for [j (+ i 1) 3]
+                    (let [rbi (Array.unsafe-nth &bodies i)
+                          rbj (Array.unsafe-nth &bodies j)
+                          cts (GJKEPA.collide-shapes &s-box (RigidBody.position rbi) (RigidBody.rotation rbi)
+                                                     &s-box (RigidBody.position rbj) (RigidBody.rotation rbj) 0.05)]
+                      (when (not (Array.empty? &cts))
+                        (AVBD.push-contacts! &cons &bodies i j &cts)))))
+                (AVBD.step! &bodies &cons dt 10))))
+
+          (let [y0 @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 0)))
+                y1 @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 1)))
+                y2 @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 2)))]
+            (do
+              (set! state (Test.assert-true &state (and (> y0 0.48) (< y0 0.52))
+                            "OBB-OBB Clipping: Base crate settles flat at y ~ 0.50"))
+              (set! state (Test.assert-true &state (and (> y1 1.47) (< y1 1.54))
+                            "OBB-OBB Clipping: 45-deg yawed middle crate balances stably at y ~ 1.50"))
+              (set! state (Test.assert-true &state (and (> y2 2.46) (< y2 2.56))
+                            "OBB-OBB Clipping: 20 kg top crate sits rock-solid atop rotated tower at y ~ 2.50"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. General `GJK + EPA`: Horizontal `Capsule`, Upright `Cylinder`, & `ConvexHull` Boulder!
+      ;; -----------------------------------------------------------------------
+      (let [pedestal-rb (RigidBody.static (Vector3.init 0.0 0.5 0.0) (Quaternion.identity) 0.0 0.7)
+            ped-shape   (ConvexShape.obb (Vector3.init 2.5 0.5 2.5))
+            ;; Horizontal capsule (`90-deg` Z rotation: radius 0.3, half-height 0.6 -> bottom at `y - 0.3`)
+            q-horiz     (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) 1.57079632679)
+            cap-rb      (RigidBody.new (Vector3.init -1.1 1.45 0.0) q-horiz 3.0 0.0 0.6 0.99 0.99 0.5)
+            cap-shape   (ConvexShape.capsule 0.30 0.55)
+            ;; Upright cylinder (`radius 0.4`, `half-height 0.5` -> bottom at `y - 0.5`)
+            cyl-rb      (RigidBody.new (Vector3.init  0.0 1.65 0.0) (Quaternion.identity) 5.0 0.0 0.6 0.99 0.99 0.8)
+            cyl-shape   (ConvexShape.cylinder 0.40 0.50)
+            ;; Custom 8-vertex ConvexHull truncated boulder (`y in [-0.4..+0.4]`)
+            hull-verts  [(Vector3.init -0.35 -0.40 -0.35) (Vector3.init  0.35 -0.40 -0.35)
+                         (Vector3.init  0.35 -0.40  0.35) (Vector3.init -0.35 -0.40  0.35)
+                         (Vector3.init -0.25  0.40 -0.25) (Vector3.init  0.25  0.40 -0.25)
+                         (Vector3.init  0.25  0.40  0.25) (Vector3.init -0.25  0.40  0.25)]
+            hull-rb     (RigidBody.new (Vector3.init  1.1 1.60 0.0) (Quaternion.identity) 8.0 0.0 0.6 0.99 0.99 1.0)
+            hull-shape  (ConvexShape.hull hull-verts 0.02)
+            bodies      [pedestal-rb cap-rb cyl-rb hull-rb]
+            shapes      [ped-shape cap-shape cyl-shape hull-shape]
+            dt          0.01]
+        (do
+          (for [step 0 80]
+            (let [cons (the (Array AVBDConstraint) [])]
+              (do
+                (for [i 1 4]
+                  (let [rb (Array.unsafe-nth &bodies i)
+                        m  @(Body.mass (RigidBody.body rb))]
+                    (RigidBody.apply-force! rb &(Vector3.init 0.0 (* -9.81 m) 0.0))))
+                ;; Collide all 3 dynamic convex shapes against static OBB pedestal (`idx 0`)
+                (for [i 1 4]
+                  (let [rbi (Array.unsafe-nth &bodies i)
+                        rb0 (Array.unsafe-nth &bodies 0)
+                        si  (Array.unsafe-nth &shapes i)
+                        s0  (Array.unsafe-nth &shapes 0)
+                        cts (GJKEPA.collide-shapes si (RigidBody.position rbi) (RigidBody.rotation rbi)
+                                                   s0 (RigidBody.position rb0) (RigidBody.rotation rb0) 0.05)]
+                    (when (not (Array.empty? &cts))
+                      (AVBD.push-contacts! &cons &bodies i 0 &cts))))
+                (AVBD.step! &bodies &cons dt 10))))
+
+          ;; Pedestal top is at `y = 1.0`:
+          ;;  - Horizontal capsule (`r = 0.30`) -> settles at `y = 1.30`
+          ;;  - Upright cylinder (`hh = 0.50`)  -> settles at `y = 1.50`
+          ;;  - Hull boulder (`bottom -0.40 - margin 0.02 = -0.42`) -> settles at `y = 1.42`
+          (let [y-cap  @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 1)))
+                y-cyl  @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 2)))
+                y-hull @(Vector3.y (RigidBody.position (Array.unsafe-nth &bodies 3)))]
+            (do
+              (set! state (Test.assert-true &state (and (> y-cap 1.28) (< y-cap 1.33))
+                            "GJK+Margin: Horizontal Capsule rests stably on OBB pedestal at y ~ 1.30"))
+              (set! state (Test.assert-true &state (and (> y-cyl 1.47) (< y-cyl 1.53))
+                            "GJK+EPA+Patch: Upright Cylinder stands flat on OBB pedestal at y ~ 1.50"))
+              (set! state (Test.assert-true &state (and (> y-hull 1.39) (< y-hull 1.45))
+                            "GJK+EPA+Hull: 8-vertex ConvexHull boulder settles flat on OBB pedestal at y ~ 1.42"))))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

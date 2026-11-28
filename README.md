@@ -4,6 +4,8 @@ A consolidated Physics Library suite for the Carp programming language.
 
 ## Modules Included
 - **[AVBD (6-DOF CPU + WebGPU WGSL)](#avbd)**: Augmented Vertex Block Descent (`avbd.carp`, `avbd_wgsl.carp`, `avbd_wgpu.h`) — `10,000:1` mass ratios, static/dynamic Coulomb friction cones, and Distance / Rope / Ball-Socket / Spring constraints on CPU & GPU!
+- **[BVH (Dynamic Fat-AABB SAH Tree)](#bvh--gjkepa)**: Flat pool-allocated incremental Bounding Volume Hierarchy (`bvh.carp`) with `O(1)` in-margin moves, `SAH` + AVL tree rotations, `O(log N)` infinite-range ordered raycasts, and 6-plane frustum culling.
+- **[GJKEPA (Universal 6-DOF Convex Narrowphase)](#bvh--gjkepa)**: Support-map Voronoi `GJK` + 3D `EPA` + 15-axis `OBB-OBB` Sutherland-Hodgman face clipping (`gjk_epa.carp`) for oriented `Sphere`, `Capsule`, `OBB`, `Cylinder`, `Cone`, and arbitrary `ConvexHull`s.
 - **[Collision](#collision)**: See module documentation below.
 - **[Dynamics](#dynamics)**: See module documentation below.
 - **[Geometry](#geometry)**: See module documentation below.

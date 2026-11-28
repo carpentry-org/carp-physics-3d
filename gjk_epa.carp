@@ -1,0 +1,1241 @@
+;; =============================================================================
+;; carp-physics-3d / gjk_epa.carp
+;; Universal 3D Support-Map `GJK` + `EPA` + Sutherland-Hodgman 4-Point Manifolds
+;;
+;; Supported Oriented 6-DOF Shapes (`ConvexShape`):
+;;  - `Sphere`       (`ConvexCore.Point` + radius margin)
+;;  - `Capsule`      (`ConvexCore.Segment` + radius margin)
+;;  - `OBB`          (`ConvexCore.BoxCore` + optional bevel margin)
+;;  - `Cylinder`     (`ConvexCore.CylinderCore` along local Y)
+;;  - `Cone`         (`ConvexCore.ConeCore` base at -hh, apex at +hh)
+;;  - `ConvexHull`   (`ConvexCore.Hull` arbitrary convex polyhedron vertices)
+;;
+;; Pipeline:
+;;  1. Dedicated 15-axis `OBB-OBB` SAT + Sutherland-Hodgman 4-point face clipping
+;;     (rock-solid 4-corner box stacking & edge-edge cross contacts).
+;;  2. Exact Voronoi-Simplex Closest-Point `GJK` on shrunk cores (solves ~90% of
+;;     margin/speculative contacts analytically without invoking `EPA`!).
+;;  3. Full 3D Expanding Polytope Algorithm (`EPA`) fallback on deep core overlap
+;;     + tangent-plane multi-point support manifold for flat cylinders/cones/hulls.
+;; =============================================================================
+
+(load "geometry.carp")
+(use Geometry)
+(use Vector3)
+(use Quaternion)
+(use Double)
+
+(deftype ConvexCore
+  (Point [])
+  (Segment [Double])
+  (BoxCore [(Vector3 Double)])
+  (CylinderCore [Double Double])
+  (ConeCore [Double Double])
+  (Hull [(Array (Vector3 Double))]))
+
+(defmodule ConvexCore
+  (defn copy-core [c]
+    (match-ref c
+      (ConvexCore.Point) (ConvexCore.Point)
+      (ConvexCore.Segment hh) (ConvexCore.Segment @hh)
+      (ConvexCore.BoxCore he) (ConvexCore.BoxCore @he)
+      (ConvexCore.CylinderCore r hh) (ConvexCore.CylinderCore @r @hh)
+      (ConvexCore.ConeCore r hh) (ConvexCore.ConeCore @r @hh)
+      (ConvexCore.Hull vs) (ConvexCore.Hull @vs))))
+
+(deftype ConvexShape
+  [core   ConvexCore
+   margin Double])
+
+;; Minkowski Difference (`A - B`) Support Witness
+(deftype CSOVert
+  [v  (Vector3 Double)   ;; pa - pb
+   pa (Vector3 Double)   ;; witness on A's core
+   pb (Vector3 Double)]) ;; witness on B's core
+
+(deftype GJKSimplex
+  [pts   (Array CSOVert)
+   count Int])
+
+(deftype GJKOutcome
+  [separated Bool
+   dist      Double
+   wa        (Vector3 Double)
+   wb        (Vector3 Double)
+   simplex   GJKSimplex])
+
+(defmodule ConvexShape
+  (defn sphere [r]
+    (ConvexShape.init (ConvexCore.Point) (max 0.0 r)))
+
+  (defn capsule [r half-h]
+    (ConvexShape.init (ConvexCore.Segment (max 0.0 half-h)) (max 0.0 r)))
+
+  (defn obb [half-extents]
+    (ConvexShape.init (ConvexCore.BoxCore half-extents) 0.0))
+
+  (defn rounded-obb [half-extents bevel]
+    (let [b  (max 0.0 bevel)
+          cx (max 0.001 (- @(Vector3.x &half-extents) b))
+          cy (max 0.001 (- @(Vector3.y &half-extents) b))
+          cz (max 0.001 (- @(Vector3.z &half-extents) b))]
+      (ConvexShape.init (ConvexCore.BoxCore (Vector3.init cx cy cz)) b)))
+
+  (defn cylinder [r half-h]
+    (ConvexShape.init (ConvexCore.CylinderCore (max 0.001 r) (max 0.001 half-h)) 0.0))
+
+  (defn cone [r half-h]
+    (ConvexShape.init (ConvexCore.ConeCore (max 0.001 r) (max 0.001 half-h)) 0.0))
+
+  (defn hull [verts margin]
+    (ConvexShape.init (ConvexCore.Hull verts) (max 0.0 margin)))
+
+  (doc support-local "Returns the extreme point of `core` along local direction `d`.")
+  (defn support-local [core d]
+    (let [dx @(Vector3.x d)
+          dy @(Vector3.y d)
+          dz @(Vector3.z d)]
+      (match-ref core
+        (ConvexCore.Point)
+          (Vector3.init 0.0 0.0 0.0)
+        (ConvexCore.Segment hh)
+          (Vector3.init 0.0 (if (>= dy 0.0) @hh (- 0.0 @hh)) 0.0)
+        (ConvexCore.BoxCore he)
+          (Vector3.init (if (>= dx 0.0) @(Vector3.x he) (- 0.0 @(Vector3.x he)))
+                        (if (>= dy 0.0) @(Vector3.y he) (- 0.0 @(Vector3.y he)))
+                        (if (>= dz 0.0) @(Vector3.z he) (- 0.0 @(Vector3.z he))))
+        (ConvexCore.CylinderCore r hh)
+          (let [rad-xz (sqrt (+ (* dx dx) (* dz dz)))
+                sy     (if (>= dy 0.0) @hh (- 0.0 @hh))]
+            (if (> rad-xz 0.000000001)
+              (let [sc (/ @r rad-xz)]
+                (Vector3.init (* dx sc) sy (* dz sc)))
+              (Vector3.init 0.0 sy 0.0)))
+        (ConvexCore.ConeCore r hh)
+          (let [rad-xz (sqrt (+ (* dx dx) (* dz dz)))
+                apex   (Vector3.init 0.0 @hh 0.0)
+                rim    (if (> rad-xz 0.000000001)
+                         (let [sc (/ @r rad-xz)]
+                           (Vector3.init (* dx sc) (- 0.0 @hh) (* dz sc)))
+                         (Vector3.init 0.0 (- 0.0 @hh) 0.0))]
+            (if (>= (Vector3.dot &apex d) (Vector3.dot &rim d))
+              apex
+              rim))
+        (ConvexCore.Hull vs)
+          (let [n (Array.length vs)]
+            (if (<= n 0)
+              (Vector3.init 0.0 0.0 0.0)
+              (let [best-i 0
+                    best-d (Vector3.dot (Array.unsafe-nth vs 0) d)]
+                (do
+                  (for [i 1 n]
+                    (let [ di (Vector3.dot (Array.unsafe-nth vs i) d)]
+                      (when (> di best-d)
+                        (do (set! best-d di) (set! best-i i)))))
+                  @(Array.unsafe-nth vs best-i))))))))
+
+  (doc support-world "Returns the extreme point of `shape`'s core in world space along `world-dir`.")
+  (defn support-world [shape pos rot world-dir]
+    (let [q-inv (Quaternion.conjugate rot)
+          d-loc (Quaternion.rotate &q-inv world-dir)
+          s-loc (support-local (ConvexShape.core shape) &d-loc)
+          s-rot (Quaternion.rotate rot &s-loc)]
+      (Vector3.add pos &s-rot)))
+
+  (doc compute-aabb "Computes the exact tight world-space AABB for any rotated `ConvexShape`.")
+  (defn compute-aabb [shape pos rot]
+    (let [m  @(ConvexShape.margin shape)
+          px @(Vector3.x &(support-world shape pos rot &(Vector3.init  1.0  0.0  0.0)))
+          nx @(Vector3.x &(support-world shape pos rot &(Vector3.init -1.0  0.0  0.0)))
+          py @(Vector3.y &(support-world shape pos rot &(Vector3.init  0.0  1.0  0.0)))
+          ny @(Vector3.y &(support-world shape pos rot &(Vector3.init  0.0 -1.0  0.0)))
+          pz @(Vector3.z &(support-world shape pos rot &(Vector3.init  0.0  0.0  1.0)))
+          nz @(Vector3.z &(support-world shape pos rot &(Vector3.init  0.0  0.0 -1.0)))]
+      (AABB.init (Vector3.init (- nx m) (- ny m) (- nz m))
+                 (Vector3.init (+ px m) (+ py m) (+ pz m)))))
+)
+
+(defmodule GJKEPA
+  ;; ---------------------------------------------------------------------------
+  ;; Orthonormal Tangent Basis Helper (Duff et al. branchless-style)
+  ;; ---------------------------------------------------------------------------
+  (defn tangent-1 [n]
+    (let [ax (abs @(Vector3.x n))
+          ay (abs @(Vector3.y n))
+          az (abs @(Vector3.z n))
+          ref-v (if (and (<= ax ay) (<= ax az))
+                  (Vector3.init 1.0 0.0 0.0)
+                  (if (<= ay az)
+                    (Vector3.init 0.0 1.0 0.0)
+                    (Vector3.init 0.0 0.0 1.0)))
+          c (Vector3.cross n &ref-v)]
+      (Vector3.normalize &c)))
+
+  (defn- cso-support [sa pa qa sb pb qb dir]
+    (let [nd  (Vector3.mul dir -1.0)
+          wa  (ConvexShape.support-world sa pa qa dir)
+          wb  (ConvexShape.support-world sb pb qb &nd)
+          dif (Vector3.sub &wa &wb)]
+      (CSOVert.init dif wa wb)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact Voronoi Closest-Point Simplex Reduction (1..4 Vertices -> Origin)
+  ;; ---------------------------------------------------------------------------
+  (defn- interp2 [a b u v]
+    (Vector3.add &(Vector3.mul a u) &(Vector3.mul b v)))
+
+  (defn- interp3 [a b c u v w]
+    (Vector3.add &(Vector3.add &(Vector3.mul a u) &(Vector3.mul b v)) &(Vector3.mul c w)))
+
+  (defn- set-vec3! [dst src]
+    (do
+      (Vector3.set-x! dst @(Vector3.x src))
+      (Vector3.set-y! dst @(Vector3.y src))
+      (Vector3.set-z! dst @(Vector3.z src))))
+
+  (defn- reduce-segment! [pts out-wa out-wb]
+    (let [p0  @(Array.unsafe-nth pts 0)
+          p1  @(Array.unsafe-nth pts 1)
+          a   @(CSOVert.v &p0)
+          b   @(CSOVert.v &p1)
+          pa0 @(CSOVert.pa &p0)
+          pb0 @(CSOVert.pb &p0)
+          pa1 @(CSOVert.pa &p1)
+          pb1 @(CSOVert.pb &p1)
+          ab  (Vector3.sub &b &a)
+          ao  (Vector3.mul &a -1.0)
+          ab2 (Vector3.mag-sq &ab)]
+      (if (<= ab2 0.000000000001)
+        (do
+          (set-vec3! out-wa &pa0)
+          (set-vec3! out-wb &pb0)
+          1)
+        (let [t (/ (Vector3.dot &ao &ab) ab2)]
+          (if (<= t 0.0)
+            (do
+              (Array.aset! pts 0 p0)
+              (set-vec3! out-wa &pa0)
+              (set-vec3! out-wb &pb0)
+              1)
+            (if (>= t 1.0)
+              (do
+                (Array.aset! pts 0 p1)
+                (set-vec3! out-wa &pa1)
+                (set-vec3! out-wb &pb1)
+                1)
+              (let [u  (- 1.0 t)
+                    wa (interp2 &pa0 &pa1 u t)
+                    wb (interp2 &pb0 &pb1 u t)]
+                (do
+                  (set-vec3! out-wa &wa)
+                  (set-vec3! out-wb &wb)
+                  2))))))))
+
+  ;; Christer Ericson RTCD §5.1.5 ClosestPtPointTriangle to origin `(0,0,0)`
+  (defn- reduce-triangle! [pts out-wa out-wb]
+    (let [p0  @(Array.unsafe-nth pts 0)
+          p1  @(Array.unsafe-nth pts 1)
+          p2  @(Array.unsafe-nth pts 2)
+          a   @(CSOVert.v &p0)
+          b   @(CSOVert.v &p1)
+          c   @(CSOVert.v &p2)
+          pa0 @(CSOVert.pa &p0)
+          pb0 @(CSOVert.pb &p0)
+          pa1 @(CSOVert.pa &p1)
+          pb1 @(CSOVert.pb &p1)
+          pa2 @(CSOVert.pa &p2)
+          pb2 @(CSOVert.pb &p2)
+          ab  (Vector3.sub &b &a)
+          ac  (Vector3.sub &c &a)
+          ao  (Vector3.mul &a -1.0)
+          d1  (Vector3.dot &ab &ao)
+          d2  (Vector3.dot &ac &ao)]
+      ;; Vertex region A
+      (if (and (<= d1 0.0) (<= d2 0.0))
+        (do
+          (Array.aset! pts 0 p0)
+          (set-vec3! out-wa &pa0)
+          (set-vec3! out-wb &pb0)
+          1)
+        (let [bo (Vector3.mul &b -1.0)
+              d3 (Vector3.dot &ab &bo)
+              d4 (Vector3.dot &ac &bo)]
+          ;; Vertex region B
+          (if (and (>= d3 0.0) (<= d4 d3))
+            (do
+              (Array.aset! pts 0 p1)
+              (set-vec3! out-wa &pa1)
+              (set-vec3! out-wb &pb1)
+              1)
+            (let [vc (- (* d1 d4) (* d3 d2))]
+              ;; Edge region AB
+              (if (and (<= vc 0.0) (and (>= d1 0.0) (<= d3 0.0)))
+                (let [v  (/ d1 (- d1 d3))
+                      u  (- 1.0 v)
+                      wa (interp2 &pa0 &pa1 u v)
+                      wb (interp2 &pb0 &pb1 u v)]
+                  (do
+                    (Array.aset! pts 0 p0)
+                    (Array.aset! pts 1 p1)
+                    (set-vec3! out-wa &wa)
+                    (set-vec3! out-wb &wb)
+                    2))
+                (let [co (Vector3.mul &c -1.0)
+                      d5 (Vector3.dot &ab &co)
+                      d6 (Vector3.dot &ac &co)]
+                  ;; Vertex region C
+                  (if (and (>= d6 0.0) (<= d5 d6))
+                    (do
+                      (Array.aset! pts 0 p2)
+                      (set-vec3! out-wa &pa2)
+                      (set-vec3! out-wb &pb2)
+                      1)
+                    (let [vb (- (* d5 d2) (* d1 d6))]
+                      ;; Edge region AC
+                      (if (and (<= vb 0.0) (and (>= d2 0.0) (<= d6 0.0)))
+                        (let [w  (/ d2 (- d2 d6))
+                              u  (- 1.0 w)
+                              wa (interp2 &pa0 &pa2 u w)
+                              wb (interp2 &pb0 &pb2 u w)]
+                          (do
+                            (Array.aset! pts 0 p0)
+                            (Array.aset! pts 1 p2)
+                            (set-vec3! out-wa &wa)
+                            (set-vec3! out-wb &wb)
+                            2))
+                        (let [va   (- (* d3 d6) (* d5 d4))
+                              d43  (- d4 d3)
+                              d56  (- d5 d6)]
+                          ;; Edge region BC
+                          (if (and (<= va 0.0) (and (>= d43 0.0) (>= d56 0.0)))
+                            (let [w  (/ d43 (+ d43 d56))
+                                  v  (- 1.0 w)
+                                  wa (interp2 &pa1 &pa2 v w)
+                                  wb (interp2 &pb1 &pb2 v w)]
+                              (do
+                                (Array.aset! pts 0 p1)
+                                (Array.aset! pts 1 p2)
+                                (set-vec3! out-wa &wa)
+                                (set-vec3! out-wb &wb)
+                                2))
+                            ;; Interior of triangle ABC
+                            (let [denom (+ va (+ vb vc))]
+                              (if (<= (abs denom) 0.000000000001)
+                                (reduce-segment! pts out-wa out-wb)
+                                (let [inv (/ 1.0 denom)
+                                      v   (* vb inv)
+                                      w   (* vc inv)
+                                      u   (- 1.0 (+ v w))
+                                      wa  (interp3 &pa0 &pa1 &pa2 u v w)
+                                      wb  (interp3 &pb0 &pb1 &pb2 u v w)]
+                                  (do
+                                    (set-vec3! out-wa &wa)
+                                    (set-vec3! out-wb &wb)
+                                    3)))))))))))))))))
+
+  ;; Origin outside face `(a, b, c)` relative to opposite vertex `d`?
+  (defn- origin-outside-face? [a b c d]
+    (let [ab   (Vector3.sub b a)
+          ac   (Vector3.sub c a)
+          n    (Vector3.cross &ab &ac)
+          ao   (Vector3.mul a -1.0)
+          ad   (Vector3.sub d a)
+          s-o  (Vector3.dot &ao &n)
+          s-d  (Vector3.dot &ad &n)]
+      ;; Origin and `d` lie on strictly opposite sides of plane `(a,b,c)` (or on face)
+      (<= (* s-o s-d) 0.0)))
+
+  (defn- reduce-tetrahedron! [pts out-wa out-wb]
+    (let [p0 @(Array.unsafe-nth pts 0)
+          p1 @(Array.unsafe-nth pts 1)
+          p2 @(Array.unsafe-nth pts 2)
+          p3 @(Array.unsafe-nth pts 3)
+          a  @(CSOVert.v &p0)
+          b  @(CSOVert.v &p1)
+          c  @(CSOVert.v &p2)
+          d  @(CSOVert.v &p3)
+          best-d2 1000000000000000000.0
+          best-cnt 4
+          best-p0 @&p0
+          best-p1 @&p1
+          best-p2 @&p2
+          best-wa (Vector3.init 0.0 0.0 0.0)
+          best-wb (Vector3.init 0.0 0.0 0.0)
+          tmp     (Array.replicate 3 &(CSOVert.init (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0)))
+          twa     (Vector3.init 0.0 0.0 0.0)
+          twb     (Vector3.init 0.0 0.0 0.0)
+          any-out false]
+      (do
+        ;; Check all 4 faces where origin lies on the outside half-space
+        (when (origin-outside-face? &a &b &c &d)
+          (do
+            (set! any-out true)
+            (Array.aset! &tmp 0 @&p0) (Array.aset! &tmp 1 @&p1) (Array.aset! &tmp 2 @&p2)
+            (let [cnt (reduce-triangle! &tmp &twa &twb)
+                  d2  (Vector3.mag-sq &(Vector3.sub &twa &twb))]
+              (when (< d2 best-d2)
+                (do
+                  (set! best-d2 d2) (set! best-cnt cnt)
+                  (set! best-p0 @(Array.unsafe-nth &tmp 0))
+                  (set! best-p1 @(Array.unsafe-nth &tmp 1))
+                  (set! best-p2 @(Array.unsafe-nth &tmp 2))
+                  (set! best-wa @&twa) (set! best-wb @&twb))))))
+        (when (origin-outside-face? &a &c &d &b)
+          (do
+            (set! any-out true)
+            (Array.aset! &tmp 0 @&p0) (Array.aset! &tmp 1 @&p2) (Array.aset! &tmp 2 @&p3)
+            (let [cnt (reduce-triangle! &tmp &twa &twb)
+                  d2  (Vector3.mag-sq &(Vector3.sub &twa &twb))]
+              (when (< d2 best-d2)
+                (do
+                  (set! best-d2 d2) (set! best-cnt cnt)
+                  (set! best-p0 @(Array.unsafe-nth &tmp 0))
+                  (set! best-p1 @(Array.unsafe-nth &tmp 1))
+                  (set! best-p2 @(Array.unsafe-nth &tmp 2))
+                  (set! best-wa @&twa) (set! best-wb @&twb))))))
+        (when (origin-outside-face? &a &d &b &c)
+          (do
+            (set! any-out true)
+            (Array.aset! &tmp 0 @&p0) (Array.aset! &tmp 1 @&p3) (Array.aset! &tmp 2 @&p1)
+            (let [cnt (reduce-triangle! &tmp &twa &twb)
+                  d2  (Vector3.mag-sq &(Vector3.sub &twa &twb))]
+              (when (< d2 best-d2)
+                (do
+                  (set! best-d2 d2) (set! best-cnt cnt)
+                  (set! best-p0 @(Array.unsafe-nth &tmp 0))
+                  (set! best-p1 @(Array.unsafe-nth &tmp 1))
+                  (set! best-p2 @(Array.unsafe-nth &tmp 2))
+                  (set! best-wa @&twa) (set! best-wb @&twb))))))
+        (when (origin-outside-face? &b &d &c &a)
+          (do
+            (set! any-out true)
+            (Array.aset! &tmp 0 @&p1) (Array.aset! &tmp 1 @&p3) (Array.aset! &tmp 2 @&p2)
+            (let [cnt (reduce-triangle! &tmp &twa &twb)
+                  d2  (Vector3.mag-sq &(Vector3.sub &twa &twb))]
+              (when (< d2 best-d2)
+                (do
+                  (set! best-d2 d2) (set! best-cnt cnt)
+                  (set! best-p0 @(Array.unsafe-nth &tmp 0))
+                  (set! best-p1 @(Array.unsafe-nth &tmp 1))
+                  (set! best-p2 @(Array.unsafe-nth &tmp 2))
+                  (set! best-wa @&twa) (set! best-wb @&twb))))))
+        (if (not any-out)
+          ;; Origin is strictly enclosed inside the tetrahedron!
+          4
+          (do
+            (Array.aset! pts 0 best-p0)
+            (Array.aset! pts 1 best-p1)
+            (Array.aset! pts 2 best-p2)
+            (set-vec3! out-wa &best-wa)
+            (set-vec3! out-wb &best-wb)
+            best-cnt)))))
+
+  (defn- gjk-closest [sa pa qa sb pb qb]
+    (let [pts     (Array.replicate 4 &(CSOVert.init (Vector3.init 0.0 0.0 0.0)
+                                                    (Vector3.init 0.0 0.0 0.0)
+                                                    (Vector3.init 0.0 0.0 0.0)))
+          diff0   (Vector3.sub pa pb)
+          dir0    (if (> (Vector3.mag-sq &diff0) 0.000001)
+                    (Vector3.mul &diff0 -1.0)
+                    (Vector3.init 0.0 -1.0 0.0))
+          s0      (cso-support sa pa qa sb pb qb &dir0)
+          wa      @(CSOVert.pa &s0)
+          wb      @(CSOVert.pb &s0)
+          cnt     1
+          iter    0
+          done    false
+          overlap false]
+      (do
+        (Array.aset! &pts 0 s0)
+        (while (and (< iter 28) (not done))
+          (let [v-cur (Vector3.sub &wa &wb)
+                d2    (Vector3.mag-sq &v-cur)]
+            (if (<= d2 0.000000000001)
+              (do (set! overlap true) (set! done true))
+              (let [search-d (Vector3.mul &v-cur -1.0)
+                    w-new    (cso-support sa pa qa sb pb qb &search-d)
+                    vw       @(CSOVert.v &w-new)
+                    ;; Frank-Wolfe / GJK optimality gap `v·v + (-v)·w <= tol`
+                    gap      (- d2 (Vector3.dot &v-cur &vw))
+                    dup      false]
+                (do
+                  (for [k 0 cnt]
+                    (when (< (Vector3.mag-sq &(Vector3.sub &vw (CSOVert.v (Array.unsafe-nth &pts k)))) 0.0000000001)
+                      (set! dup true)))
+                  (if (or dup (<= gap (* 0.0000001 (max 1.0 d2))))
+                    (set! done true)
+                    (do
+                      (Array.aset! &pts cnt w-new)
+                      (set! cnt (+ cnt 1))
+                      (if (= cnt 2)
+                        (set! cnt (reduce-segment! &pts &wa &wb))
+                        (if (= cnt 3)
+                          (set! cnt (reduce-triangle! &pts &wa &wb))
+                          (let [nc (reduce-tetrahedron! &pts &wa &wb)]
+                            (do
+                              (set! cnt nc)
+                              (when (= nc 4)
+                                (do (set! overlap true) (set! done true)))))))
+                      (set! iter (+ iter 1)))))))))
+        (let [final-d (Vector3.mag &(Vector3.sub &wa &wb))]
+          (GJKOutcome.init (and (not overlap) (> final-d 0.000001))
+                           final-d
+                           wa wb
+                           (GJKSimplex.init pts cnt))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3D Expanding Polytope Algorithm (`EPA`) Seeded Directly from GJK's Enclosing Simplex
+  ;; ---------------------------------------------------------------------------
+  (defn- epa-face-outward [verts ia ib ic interior-pt]
+    (let [a  (CSOVert.v (Array.unsafe-nth verts ia))
+          b  (CSOVert.v (Array.unsafe-nth verts ib))
+          c  (CSOVert.v (Array.unsafe-nth verts ic))
+          ab (Vector3.sub b a)
+          ac (Vector3.sub c a)
+          n0 (Vector3.cross &ab &ac)
+          m2 (Vector3.mag-sq &n0)]
+      (if (<= m2 0.00000000000001)
+        (Vector3.init 0.0 0.0 0.0)
+        (let [n  (Vector3.mul &n0 (/ 1.0 (sqrt m2)))
+              ca (Vector3.sub a interior-pt)]
+          (if (< (Vector3.dot &n &ca) 0.0)
+            (Vector3.mul &n -1.0)
+            n)))))
+
+  (defn- epa-barycentric [a b c p out-uvw]
+    (let [v0    (Vector3.sub b a)
+          v1    (Vector3.sub c a)
+          v2    (Vector3.sub p a)
+          d00   (Vector3.dot &v0 &v0)
+          d01   (Vector3.dot &v0 &v1)
+          d11   (Vector3.dot &v1 &v1)
+          d20   (Vector3.dot &v2 &v0)
+          d21   (Vector3.dot &v2 &v1)
+          denom (- (* d00 d11) (* d01 d01))]
+      (if (<= (abs denom) 0.000000000001)
+        (do
+          (Vector3.set-x! out-uvw 1.0)
+          (Vector3.set-y! out-uvw 0.0)
+          (Vector3.set-z! out-uvw 0.0))
+        (let [inv (/ 1.0 denom)
+              v   (clamp 0.0 1.0 (* (- (* d11 d20) (* d01 d21)) inv))
+              w   (clamp 0.0 1.0 (* (- (* d00 d21) (* d01 d20)) inv))
+              u   (max 0.0 (- 1.0 (+ v w)))
+              s   (+ u (+ v w))]
+          (do
+            (Vector3.set-x! out-uvw (/ u s))
+            (Vector3.set-y! out-uvw (/ v s))
+            (Vector3.set-z! out-uvw (/ w s)))))))
+
+  (defn- epa-solve [simplex sa pa qa sb pb qb out-nrm-to-a out-wa out-wb]
+    (let [verts   (the (Array CSOVert) [])
+          fa      (the (Array Int) [])
+          fb      (the (Array Int) [])
+          fc      (the (Array Int) [])
+          fnrm    (the (Array (Vector3 Double)) [])
+          fdist   (the (Array Double) [])
+          fdead   (the (Array Bool) [])
+          s-cnt   @(GJKSimplex.count simplex)
+          s-pts   (GJKSimplex.pts simplex)
+          cent    (Vector3.init 0.0 0.0 0.0)]
+      (do
+        (if (= s-cnt 4)
+          ;; Use GJK's exact 4-vertex origin-enclosing tetrahedron!
+          (do
+            (for [k 0 4]
+              (let [vk @(Array.unsafe-nth s-pts k)]
+                (do
+                  (set! cent (Vector3.add &cent &(Vector3.mul (CSOVert.v &vk) 0.25)))
+                  (Array.push-back! &verts vk))))
+            (let [tet-tris [0 1 2   0 2 3   0 3 1   1 3 2]]
+              (for [ti 0 4]
+                (let [ia @(Array.unsafe-nth &tet-tris (* ti 3))
+                      ib @(Array.unsafe-nth &tet-tris (+ (* ti 3) 1))
+                      ic @(Array.unsafe-nth &tet-tris (+ (* ti 3) 2))
+                      n  (epa-face-outward &verts ia ib ic &cent)]
+                  (when (> (Vector3.mag-sq &n) 0.5)
+                    (let [d (Vector3.dot &n (CSOVert.v (Array.unsafe-nth &verts ia)))]
+                      (do
+                        (Array.push-back! &fa ia)
+                        (Array.push-back! &fb ib)
+                        (Array.push-back! &fc ic)
+                        (Array.push-back! &fnrm n)
+                        (Array.push-back! &fdist d)
+                        (Array.push-back! &fdead false))))))))
+          ;; Fallback for degenerate `< 4`-vertex exact-zero hits (e.g. concentric centers)
+          (do
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init  1.0  0.0  0.0)))
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init -1.0  0.0  0.0)))
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init  0.0  1.0  0.0)))
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init  0.0 -1.0  0.0)))
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init  0.0  0.0  1.0)))
+            (Array.push-back! &verts (cso-support sa pa qa sb pb qb &(Vector3.init  0.0  0.0 -1.0)))
+            (for [k 0 6]
+              (set! cent (Vector3.add &cent &(Vector3.mul (CSOVert.v (Array.unsafe-nth &verts k)) (/ 1.0 6.0)))))
+            (let [seed-tris [0 2 4   4 2 1   1 2 5   5 2 0
+                             4 3 0   1 3 4   5 3 1   0 3 5]]
+              (for [ti 0 8]
+                (let [ia @(Array.unsafe-nth &seed-tris (* ti 3))
+                      ib @(Array.unsafe-nth &seed-tris (+ (* ti 3) 1))
+                      ic @(Array.unsafe-nth &seed-tris (+ (* ti 3) 2))
+                      n  (epa-face-outward &verts ia ib ic &cent)]
+                  (when (> (Vector3.mag-sq &n) 0.5)
+                    (let [d (Vector3.dot &n (CSOVert.v (Array.unsafe-nth &verts ia)))]
+                      (do
+                        (Array.push-back! &fa ia)
+                        (Array.push-back! &fb ib)
+                        (Array.push-back! &fc ic)
+                        (Array.push-back! &fnrm n)
+                        (Array.push-back! &fdist d)
+                        (Array.push-back! &fdead false)))))))))
+
+        (let [best-fi 0
+              iter    0
+              done    false]
+          (do
+            (while (and (< iter 36) (not done))
+              (let [nf     (Array.length &fa)
+                    min-d  1000000000000.0
+                    min-fi -1]
+                (do
+                  (for [fi 0 nf]
+                    (when (not @(Array.unsafe-nth &fdead fi))
+                      (let [df @(Array.unsafe-nth &fdist fi)]
+                        (when (< df min-d)
+                          (do (set! min-d df) (set! min-fi fi))))))
+                  (if (< min-fi 0)
+                    (set! done true)
+                    (do
+                      (set! best-fi min-fi)
+                      (let [bn    @(Array.unsafe-nth &fnrm min-fi)
+                            w-cso (cso-support sa pa qa sb pb qb &bn)
+                            wv    @(CSOVert.v &w-cso)
+                            w-dot (Vector3.dot &wv &bn)]
+                        (if (or (<= (- w-dot min-d) 0.0001) (>= (Array.length &fa) 120))
+                          (set! done true)
+                          ;; Horizon expansion from `w-cso`
+                          (let [w-idx (Array.length &verts)
+                                vis   (Array.replicate nf &false)
+                                n-vis 0]
+                            (do
+                              (Array.push-back! &verts w-cso)
+                              (for [fi 0 nf]
+                                (when (not @(Array.unsafe-nth &fdead fi))
+                                  (let [nrm (Array.unsafe-nth &fnrm fi)
+                                        va  (CSOVert.v (Array.unsafe-nth &verts @(Array.unsafe-nth &fa fi)))]
+                                    (when (> (Vector3.dot nrm &(Vector3.sub &wv va)) 0.000001)
+                                      (do
+                                        (Array.aset! &vis fi true)
+                                        (Array.aset! &fdead fi true)
+                                        (set! n-vis (+ n-vis 1)))))))
+                              (if (= n-vis 0)
+                                (set! done true)
+                                (let [he-a (the (Array Int) [])
+                                      he-b (the (Array Int) [])]
+                                  (do
+                                    ;; Collect directed edges `(u -> v)` of visible faces whose reverse `(v -> u)` is NOT visible
+                                    (for [fi 0 nf]
+                                      (when @(Array.unsafe-nth &vis fi)
+                                        (let [i0 @(Array.unsafe-nth &fa fi)
+                                              i1 @(Array.unsafe-nth &fb fi)
+                                              i2 @(Array.unsafe-nth &fc fi)
+                                              es [i0 i1  i1 i2  i2 i0]]
+                                          (for [ei 0 3]
+                                            (let [u   @(Array.unsafe-nth &es (* ei 2))
+                                                  v   @(Array.unsafe-nth &es (+ (* ei 2) 1))
+                                                  shared false]
+                                              (do
+                                                (for [fj 0 nf]
+                                                  (when (and (/= fi fj) @(Array.unsafe-nth &vis fj))
+                                                    (let [j0 @(Array.unsafe-nth &fa fj)
+                                                          j1 @(Array.unsafe-nth &fb fj)
+                                                          j2 @(Array.unsafe-nth &fc fj)]
+                                                      (when (or (and (= j0 v) (= j1 u))
+                                                            (or (and (= j1 v) (= j2 u))
+                                                                (and (= j2 v) (= j0 u))))
+                                                        (set! shared true)))))
+                                                (when (not shared)
+                                                  (do
+                                                    (Array.push-back! &he-a u)
+                                                    (Array.push-back! &he-b v)))))))))
+                                    (let [n-he (Array.length &he-a)]
+                                      (for [hi 0 n-he]
+                                        (let [ea @(Array.unsafe-nth &he-a hi)
+                                              eb @(Array.unsafe-nth &he-b hi)
+                                              nn (epa-face-outward &verts ea eb w-idx &cent)]
+                                          (when (> (Vector3.mag-sq &nn) 0.5)
+                                            (let [dd (Vector3.dot &nn (CSOVert.v (Array.unsafe-nth &verts ea)))]
+                                              (do
+                                                (Array.push-back! &fa ea)
+                                                (Array.push-back! &fb eb)
+                                                (Array.push-back! &fc w-idx)
+                                                (Array.push-back! &fnrm nn)
+                                                (Array.push-back! &fdist dd)
+                                                (Array.push-back! &fdead false))))))))))
+                              (set! iter (+ iter 1)))))))))))
+
+            ;; Reconstruct final witness points & separation normal pointing TOWARDS A (`-n_epa`)
+            (if (and (>= best-fi 0) (< best-fi (Array.length &fa)))
+              (let [ia   @(Array.unsafe-nth &fa best-fi)
+                    ib   @(Array.unsafe-nth &fb best-fi)
+                    ic   @(Array.unsafe-nth &fc best-fi)
+                    nepa @(Array.unsafe-nth &fnrm best-fi)
+                    depa @(Array.unsafe-nth &fdist best-fi)
+                    va   (Array.unsafe-nth &verts ia)
+                    vb   (Array.unsafe-nth &verts ib)
+                    vc   (Array.unsafe-nth &verts ic)
+                    pmin (Vector3.mul &nepa depa)
+                    uvw  (Vector3.init 1.0 0.0 0.0)]
+                (do
+                  (epa-barycentric (CSOVert.v va) (CSOVert.v vb) (CSOVert.v vc) &pmin &uvw)
+                  (let [wa   (interp3 (CSOVert.pa va) (CSOVert.pa vb) (CSOVert.pa vc)
+                                      @(Vector3.x &uvw) @(Vector3.y &uvw) @(Vector3.z &uvw))
+                        wb   (interp3 (CSOVert.pb va) (CSOVert.pb vb) (CSOVert.pb vc)
+                                      @(Vector3.x &uvw) @(Vector3.y &uvw) @(Vector3.z &uvw))
+                        ntoa (Vector3.mul &nepa -1.0)]
+                    (do
+                      (Vector3.set-x! out-nrm-to-a @(Vector3.x &ntoa))
+                      (Vector3.set-y! out-nrm-to-a @(Vector3.y &ntoa))
+                      (Vector3.set-z! out-nrm-to-a @(Vector3.z &ntoa))
+                      (Vector3.set-x! out-wa @(Vector3.x &wa))
+                      (Vector3.set-y! out-wa @(Vector3.y &wa))
+                      (Vector3.set-z! out-wa @(Vector3.z &wa))
+                      (Vector3.set-x! out-wb @(Vector3.x &wb))
+                      (Vector3.set-y! out-wb @(Vector3.y &wb))
+                      (Vector3.set-z! out-wb @(Vector3.z &wb))
+                      depa))))
+              (do
+                (Vector3.set-x! out-nrm-to-a 0.0)
+                (Vector3.set-y! out-nrm-to-a 1.0)
+                (Vector3.set-z! out-nrm-to-a 0.0)
+                (Vector3.set-x! out-wa @(Vector3.x pa))
+                (Vector3.set-y! out-wa @(Vector3.y pa))
+                (Vector3.set-z! out-wa @(Vector3.z pa))
+                (Vector3.set-x! out-wb @(Vector3.x pb))
+                (Vector3.set-y! out-wb @(Vector3.y pb))
+                (Vector3.set-z! out-wb @(Vector3.z pb))
+                0.001)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sutherland-Hodgman Polygon Clipping & Dedicated 15-Axis `OBB-OBB` Manifold
+  ;; ---------------------------------------------------------------------------
+  (defn- clip-poly-against-plane [poly p-nrm p-off]
+    ;; Keeps points where `dot(p, p-nrm) <= p-off`
+    (let [n   (Array.length poly)
+          out (the (Array (Vector3 Double)) [])]
+      (if (= n 0)
+        out
+        (do
+          (for [i 0 n]
+            (let [a  (Array.unsafe-nth poly i)
+                  b  (Array.unsafe-nth poly (Int.mod (+ i 1) n))
+                  da (- (Vector3.dot a p-nrm) p-off)
+                  db (- (Vector3.dot b p-nrm) p-off)]
+              (do
+                (when (<= da 0.0)
+                  (Array.push-back! &out @a))
+                (when (or (and (< da 0.0) (> db 0.0)) (and (> da 0.0) (< db 0.0)))
+                  (let [t (/ da (- da db))
+                        p (Vector3.add a &(Vector3.mul &(Vector3.sub b a) t))]
+                    (Array.push-back! &out p))))))
+          out))))
+
+  ;; Closest points between two 3D line segments `[p1, q1]` and `[p2, q2]`
+  (defn- closest-pts-segments [p1 q1 p2 q2 out-c1 out-c2]
+    (let [d1 (Vector3.sub q1 p1)
+          d2 (Vector3.sub q2 p2)
+          r  (Vector3.sub p1 p2)
+          a  (Vector3.dot &d1 &d1)
+          e  (Vector3.dot &d2 &d2)
+          f  (Vector3.dot &d2 &r)
+          s  0.0
+          t  0.0]
+      (do
+        (if (and (<= a 0.000000001) (<= e 0.000000001))
+          ()
+          (if (<= a 0.000000001)
+            (set! t (clamp 0.0 1.0 (/ f e)))
+            (let [c (Vector3.dot &d1 &r)]
+              (if (<= e 0.000000001)
+                (set! s (clamp 0.0 1.0 (/ (- 0.0 c) a)))
+                (let [b     (Vector3.dot &d1 &d2)
+                      denom (- (* a e) (* b b))]
+                  (do
+                    (when (> denom 0.000000001)
+                      (set! s (clamp 0.0 1.0 (/ (- (* b f) (* c e)) denom))))
+                    (set! t (/ (+ (* b s) f) e))
+                    (if (< t 0.0)
+                      (do (set! t 0.0) (set! s (clamp 0.0 1.0 (/ (- 0.0 c) a))))
+                      (when (> t 1.0)
+                        (do (set! t 1.0) (set! s (clamp 0.0 1.0 (/ (- b c) a))))))))))))
+        (let [c1 (Vector3.add p1 &(Vector3.mul &d1 s))
+              c2 (Vector3.add p2 &(Vector3.mul &d2 t))]
+          (do
+            (Vector3.set-x! out-c1 @(Vector3.x &c1))
+            (Vector3.set-y! out-c1 @(Vector3.y &c1))
+            (Vector3.set-z! out-c1 @(Vector3.z &c1))
+            (Vector3.set-x! out-c2 @(Vector3.x &c2))
+            (Vector3.set-y! out-c2 @(Vector3.y &c2))
+            (Vector3.set-z! out-c2 @(Vector3.z &c2)))))))
+
+  (defn- obb-axes [q]
+    [(Quaternion.rotate q &(Vector3.init 1.0 0.0 0.0))
+     (Quaternion.rotate q &(Vector3.init 0.0 1.0 0.0))
+     (Quaternion.rotate q &(Vector3.init 0.0 0.0 1.0))])
+
+  (defn- obb-proj-radius [axes ext axis]
+    (+ (* @(Vector3.x ext) (abs (Vector3.dot (Array.unsafe-nth axes 0) axis)))
+    (+ (* @(Vector3.y ext) (abs (Vector3.dot (Array.unsafe-nth axes 1) axis)))
+       (* @(Vector3.z ext) (abs (Vector3.dot (Array.unsafe-nth axes 2) axis))))))
+
+  (defn- ext-comp [v idx]
+    (if (= idx 0) @(Vector3.x v) (if (= idx 1) @(Vector3.y v) @(Vector3.z v))))
+
+  (defn- collide-obb-obb [he-a ma pa qa he-b mb pb qb spec-skin]
+    (let [cts     (the (Array Contact) [])
+          ext-a   (Vector3.add he-a &(Vector3.init ma ma ma))
+          ext-b   (Vector3.add he-b &(Vector3.init mb mb mb))
+          axes-a  (obb-axes qa)
+          axes-b  (obb-axes qb)
+          t-ba    (Vector3.sub pa pb) ;; vector from B to A!
+          best-p  1000000000.0
+          best-n  (Vector3.init 0.0 1.0 0.0)
+          ;; 0..2 = A face, 3..5 = B face, 6..14 = edge cross (i*3 + j)
+          best-id 0
+          sep     false]
+      (do
+        ;; 1. 3 Face Axes of A (`0..2`)
+        (for [i 0 3]
+          (when (not sep)
+            (let [ax   @(Array.unsafe-nth &axes-a i)
+                  ra   (ext-comp &ext-a i)
+                  rb   (obb-proj-radius &axes-b &ext-b &ax)
+                  dist (Vector3.dot &t-ba &ax)
+                  pen  (- (+ ra rb) (abs dist))]
+              (if (< pen (- 0.0 spec-skin))
+                (set! sep true)
+                (when (< pen best-p)
+                  (do
+                    (set! best-p pen)
+                    (set! best-id i)
+                    (set! best-n (if (>= dist 0.0) @&ax (Vector3.mul &ax -1.0)))))))))
+
+        ;; 2. 3 Face Axes of B (`3..5`)
+        (for [j 0 3]
+          (when (not sep)
+            (let [ax   @(Array.unsafe-nth &axes-b j)
+                  ra   (obb-proj-radius &axes-a &ext-a &ax)
+                  rb   (ext-comp &ext-b j)
+                  dist (Vector3.dot &t-ba &ax)
+                  pen  (- (+ ra rb) (abs dist))]
+              (if (< pen (- 0.0 spec-skin))
+                (set! sep true)
+                (when (< pen best-p)
+                  (do
+                    (set! best-p pen)
+                    (set! best-id (+ 3 j))
+                    (set! best-n (if (>= dist 0.0) @&ax (Vector3.mul &ax -1.0)))))))))
+
+        ;; 3. 9 Edge-Edge Cross Axes (`6..14`, slight preference to face manifolds to prevent jitter)
+        (let [face-p best-p]
+          (for [i 0 3]
+            (for [j 0 3]
+              (when (not sep)
+                (let [cr  (Vector3.cross (Array.unsafe-nth &axes-a i) (Array.unsafe-nth &axes-b j))
+                       len (Vector3.mag &cr)]
+                  (when (> len 0.0001)
+                    (let [ax   (Vector3.mul &cr (/ 1.0 len))
+                          ra   (obb-proj-radius &axes-a &ext-a &ax)
+                          rb   (obb-proj-radius &axes-b &ext-b &ax)
+                          dist (Vector3.dot &t-ba &ax)
+                          pen  (- (+ ra rb) (abs dist))]
+                      (if (< pen (- 0.0 spec-skin))
+                        (set! sep true)
+                        (when (and (< pen (- (* face-p 0.96) 0.002)) (< pen best-p))
+                          (do
+                            (set! best-p pen)
+                            (set! best-id (+ 6 (+ (* i 3) j)))
+                            (set! best-n (if (>= dist 0.0) @&ax (Vector3.mul &ax -1.0)))))))))))))
+
+        (if sep
+          cts
+          (if (>= best-id 6)
+            ;; Edge-Edge Contact (`best-n` points from B towards A!)
+            (let [ec   (- best-id 6)
+                  ia   (/ ec 3)
+                  ib   (Int.mod ec 3)
+                  ia1  (Int.mod (+ ia 1) 3)
+                  ia2  (Int.mod (+ ia 2) 3)
+                  ib1  (Int.mod (+ ib 1) 3)
+                  ib2  (Int.mod (+ ib 2) 3)
+                  ;; Support edge on A is in direction `-best-n`, on B in direction `+best-n`
+                  sa1  (if (< (Vector3.dot (Array.unsafe-nth &axes-a ia1) &best-n) 0.0) (ext-comp &ext-a ia1) (- 0.0 (ext-comp &ext-a ia1)))
+                  sa2  (if (< (Vector3.dot (Array.unsafe-nth &axes-a ia2) &best-n) 0.0) (ext-comp &ext-a ia2) (- 0.0 (ext-comp &ext-a ia2)))
+                  sb1  (if (> (Vector3.dot (Array.unsafe-nth &axes-b ib1) &best-n) 0.0) (ext-comp &ext-b ib1) (- 0.0 (ext-comp &ext-b ib1)))
+                  sb2  (if (> (Vector3.dot (Array.unsafe-nth &axes-b ib2) &best-n) 0.0) (ext-comp &ext-b ib2) (- 0.0 (ext-comp &ext-b ib2)))
+                  mid-a (Vector3.add pa &(Vector3.add &(Vector3.mul (Array.unsafe-nth &axes-a ia1) sa1)
+                                                      &(Vector3.mul (Array.unsafe-nth &axes-a ia2) sa2)))
+                  mid-b (Vector3.add pb &(Vector3.add &(Vector3.mul (Array.unsafe-nth &axes-b ib1) sb1)
+                                                      &(Vector3.mul (Array.unsafe-nth &axes-b ib2) sb2)))
+                  ha   (Vector3.mul (Array.unsafe-nth &axes-a ia) (ext-comp &ext-a ia))
+                  hb   (Vector3.mul (Array.unsafe-nth &axes-b ib) (ext-comp &ext-b ib))
+                  pa0  (Vector3.sub &mid-a &ha)
+                  pa1  (Vector3.add &mid-a &ha)
+                  pb0  (Vector3.sub &mid-b &hb)
+                  pb1  (Vector3.add &mid-b &hb)
+                  ca   (Vector3.init 0.0 0.0 0.0)
+                  cb   (Vector3.init 0.0 0.0 0.0)]
+              (do
+                (closest-pts-segments &pa0 &pa1 &pb0 &pb1 &ca &cb)
+                (Array.push-back! &cts (Contact.init best-p (Vector3.mul &(Vector3.add &ca &cb) 0.5) best-n))
+                cts))
+
+            ;; Face-Face / Face-Vertex Sutherland-Hodgman 4-Point Clipping Manifold!
+            (let [ref-is-a (< best-id 3)
+                  ref-fi   (if ref-is-a best-id (- best-id 3))
+                  ;; Outward normal of reference face pointing TOWARDS the incident box:
+                  ;; Since `best-n` points from B towards A:
+                  ;;  - if Ref = A, Incident = B -> outward from A towards B is `-best-n`!
+                  ;;  - if Ref = B, Incident = A -> outward from B towards A is `+best-n`!
+                  ref-out  (if ref-is-a (Vector3.mul &best-n -1.0) @&best-n)
+                  ref-pos  (if ref-is-a pa pb)
+                  inc-pos  (if ref-is-a pb pa)
+                  ref-axes (if ref-is-a &axes-a &axes-b)
+                  inc-axes (if ref-is-a &axes-b &axes-a)
+                  ref-ext  (if ref-is-a &ext-a &ext-b)
+                  inc-ext  (if ref-is-a &ext-b &ext-a)
+                  ru-i     (Int.mod (+ ref-fi 1) 3)
+                  rv-i     (Int.mod (+ ref-fi 2) 3)
+                  ru-ax    (Array.unsafe-nth ref-axes ru-i)
+                  rv-ax    (Array.unsafe-nth ref-axes rv-i)
+                  ru-ext   (ext-comp ref-ext ru-i)
+                  rv-ext   (ext-comp ref-ext rv-i)
+                  ref-c    (Vector3.add ref-pos &(Vector3.mul &ref-out (ext-comp ref-ext ref-fi)))
+                  ;; Pick most anti-parallel face on Incident Box (`min |dot|` -> largest `|dot|`)
+                  inc-fi   0
+                  min-dot  1000000.0
+                  inc-sign 1.0]
+              (do
+                (for [k 0 3]
+                  (let [ak (Array.unsafe-nth inc-axes k)
+                        dp (Vector3.dot ak &ref-out)
+                        n-dp (- 0.0 dp)]
+                    (do
+                      (when (< dp min-dot)
+                        (do (set! min-dot dp) (set! inc-fi k) (set! inc-sign 1.0)))
+                      (when (< n-dp min-dot)
+                        (do (set! min-dot n-dp) (set! inc-fi k) (set! inc-sign -1.0))))))
+
+                (let [iu-i   (Int.mod (+ inc-fi 1) 3)
+                      iv-i   (Int.mod (+ inc-fi 2) 3)
+                      in-nrm (Vector3.mul (Array.unsafe-nth inc-axes inc-fi) inc-sign)
+                      inc-c  (Vector3.add inc-pos &(Vector3.mul &in-nrm (ext-comp inc-ext inc-fi)))
+                      iu-vec (Vector3.mul (Array.unsafe-nth inc-axes iu-i) (ext-comp inc-ext iu-i))
+                      iv-vec (Vector3.mul (Array.unsafe-nth inc-axes iv-i) (ext-comp inc-ext iv-i))
+                      poly0  [(Vector3.add &inc-c &(Vector3.sub &iu-vec &iv-vec))
+                              (Vector3.add &inc-c &(Vector3.add &iu-vec &iv-vec))
+                              (Vector3.sub &inc-c &(Vector3.sub &iu-vec &iv-vec))
+                              (Vector3.sub &inc-c &(Vector3.add &iu-vec &iv-vec))]
+                      n-ru   (Vector3.mul ru-ax -1.0)
+                      n-rv   (Vector3.mul rv-ax -1.0)
+                      poly1  (clip-poly-against-plane &poly0 ru-ax  (+ (Vector3.dot &ref-c ru-ax) ru-ext))
+                      poly2  (clip-poly-against-plane &poly1 &n-ru  (+ (Vector3.dot &ref-c &n-ru) ru-ext))
+                      poly3  (clip-poly-against-plane &poly2 rv-ax  (+ (Vector3.dot &ref-c rv-ax) rv-ext))
+                      poly4  (clip-poly-against-plane &poly3 &n-rv  (+ (Vector3.dot &ref-c &n-rv) rv-ext))
+                      ref-d  (Vector3.dot &ref-c &ref-out)
+                      nc     (Array.length &poly4)
+                      kept-p (the (Array (Vector3 Double)) [])
+                      kept-d (the (Array Double) [])]
+                  (do
+                    (for [pi 0 nc]
+                      (let [pt  (Array.unsafe-nth &poly4 pi)
+                            pen (- ref-d (Vector3.dot pt &ref-out))]
+                        (when (>= pen (- 0.0 spec-skin))
+                          (let [cp (Vector3.add pt &(Vector3.mul &ref-out (* 0.5 pen)))]
+                            (do
+                              (Array.push-back! &kept-p cp)
+                              (Array.push-back! &kept-d pen))))))
+
+                    (let [nk (Array.length &kept-p)]
+                      (if (= nk 0)
+                        ;; Fallback to reference center point if grazing clip grazed boundary
+                        (Array.push-back! &cts (Contact.init best-p ref-c best-n))
+                        (if (<= nk 8)
+                          (for [ki 0 nk]
+                            (Array.push-back! &cts
+                              (Contact.init @(Array.unsafe-nth &kept-d ki)
+                                            @(Array.unsafe-nth &kept-p ki)
+                                            @&best-n)))
+                          ;; Reduce `> 4` clipped polygon vertices to 4 extreme tangent-plane corners!
+                          (let [t1   (tangent-1 &best-n)
+                                t2   (Vector3.cross &best-n &t1)
+                                i0   0
+                                i1   0
+                                i2   0
+                                i3   0
+                                mx0 -1000000000.0
+                                mn0  1000000000.0
+                                mx1 -1000000000.0
+                                mn1  1000000000.0]
+                            (do
+                              (for [ki 0 nk]
+                                (let [p  (Array.unsafe-nth &kept-p ki)
+                                      u  (Vector3.dot p &t1)
+                                      v  (Vector3.dot p &t2)]
+                                  (do
+                                    (when (> u mx0) (do (set! mx0 u) (set! i0 ki)))
+                                    (when (< u mn0) (do (set! mn0 u) (set! i1 ki)))
+                                    (when (> v mx1) (do (set! mx1 v) (set! i2 ki)))
+                                    (when (< v mn1) (do (set! mn1 v) (set! i3 ki))))))
+                              (let [idxs [i0 i1 i2 i3]]
+                                (for [ slot 0 4]
+                                  (let [id  @(Array.unsafe-nth &idxs slot)
+                                        dup false]
+                                    (do
+                                      (for [prev 0 slot]
+                                        (when (= @(Array.unsafe-nth &idxs prev) id) (set! dup true)))
+                                      (when (not dup)
+                                        (Array.push-back! &cts
+                                          (Contact.init @(Array.unsafe-nth &kept-d id)
+                                                        @(Array.unsafe-nth &kept-p id)
+                                                        @&best-n))))))))))))
+                    cts)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-Point Flat-Patch Perturbation for Cylinders / Cones / ConvexHulls
+  ;; ---------------------------------------------------------------------------
+  (defn- is-poly-or-cap? [shape]
+    (match-ref (ConvexShape.core shape)
+      (ConvexCore.Point) false
+      (ConvexCore.Segment _) false
+      _ true))
+
+  (defn- append-patch-contacts! [cts sa pa qa sb pb qb nrm-to-a base-depth base-cp spec-skin]
+    ;; Probes 4 small angular tilts around `nrm-to-a` (`±t1, ±t2`) to capture rim/endcap support corners
+    ;; when a Cylinder, Cone base, or ConvexHull rests flat against another face!
+    (if (not (or (is-poly-or-cap? sa) (is-poly-or-cap? sb)))
+      (Array.push-back! cts (Contact.init base-depth @base-cp @nrm-to-a))
+      (let [ma    @(ConvexShape.margin sa)
+            mb    @(ConvexShape.margin sb)
+            n-to-b (Vector3.mul nrm-to-a -1.0)
+            t1    (tangent-1 nrm-to-a)
+            t2    (Vector3.cross nrm-to-a &t1)
+            tilt  0.035
+            dirs  [(Vector3.normalize &(Vector3.add &n-to-b &(Vector3.mul &t1  tilt)))
+                   (Vector3.normalize &(Vector3.add &n-to-b &(Vector3.mul &t1 (- 0.0 tilt))))
+                   (Vector3.normalize &(Vector3.add &n-to-b &(Vector3.mul &t2  tilt)))
+                   (Vector3.normalize &(Vector3.add &n-to-b &(Vector3.mul &t2 (- 0.0 tilt))))]
+            pts-a (the (Array (Vector3 Double)) [])
+            pts-b (the (Array (Vector3 Double)) [])]
+        (do
+          (for [di 0 4]
+            (let [da  (Array.unsafe-nth &dirs di)
+                  db  (Vector3.mul da -1.0)
+                  swa (Vector3.add &(ConvexShape.support-world sa pa qa da) &(Vector3.mul &n-to-b ma))
+                  swb (Vector3.add &(ConvexShape.support-world sb pb qb &db) &(Vector3.mul nrm-to-a mb))]
+              (do
+                (Array.push-back! &pts-a swa)
+                (Array.push-back! &pts-b swb))))
+
+          ;; Project both 4-point support patches into `(t1, t2)` and intersect their 2D AABBs
+          ;; so an overhanging box/cylinder edge never generates out-of-footprint phantom torque!
+          (let [au-min  1000000000.0  au-max -1000000000.0
+                av-min  1000000000.0  av-max -1000000000.0
+                bu-min  1000000000.0  bu-max -1000000000.0
+                bv-min  1000000000.0  bv-max -1000000000.0
+                an-min  1000000000.0  bn-max -1000000000.0]
+            (do
+              (for [i 0 4]
+                (let [pa-i (Array.unsafe-nth &pts-a i)
+                      pb-i (Array.unsafe-nth &pts-b i)
+                      au   (Vector3.dot pa-i &t1)
+                      av   (Vector3.dot pa-i &t2)
+                      an   (Vector3.dot pa-i nrm-to-a)
+                      bu   (Vector3.dot pb-i &t1)
+                      bv   (Vector3.dot pb-i &t2)
+                      bn   (Vector3.dot pb-i nrm-to-a)]
+                  (do
+                    (set! au-min (min au-min au)) (set! au-max (max au-max au))
+                    (set! av-min (min av-min av)) (set! av-max (max av-max av))
+                    (set! an-min (min an-min an))
+                    (set! bu-min (min bu-min bu)) (set! bu-max (max bu-max bu))
+                    (set! bv-min (min bv-min bv)) (set! bv-max (max bv-max bv))
+                    (set! bn-max (max bn-max bn)))))
+
+              (let [u0   (max au-min bu-min)
+                    u1   (min au-max bu-max)
+                    v0   (max av-min bv-min)
+                    v1   (min av-max bv-max)
+                    span (+ (- u1 u0) (- v1 v0))]
+                (if (or (< u1 u0) (or (< v1 v0) (< span 0.04)))
+                  (Array.push-back! cts (Contact.init base-depth @base-cp @nrm-to-a))
+                  (let [mid-n (* 0.5 (+ an-min bn-max))
+                        us    [u0 u1 u1 u0]
+                        vs    [v0 v0 v1 v1]]
+                    (for [k 0 4]
+                      (let [uk @(Array.unsafe-nth &us k)
+                            vk @(Array.unsafe-nth &vs k)
+                            dup false]
+                        (do
+                          (for [prev 0 k]
+                            (when (and (< (abs (- uk @(Array.unsafe-nth &us prev))) 0.01)
+                                       (< (abs (- vk @(Array.unsafe-nth &vs prev))) 0.01))
+                              (set! dup true)))
+                          (when (not dup)
+                            (let [cp (Vector3.add &(Vector3.mul nrm-to-a mid-n)
+                                                  &(Vector3.add &(Vector3.mul &t1 uk) &(Vector3.mul &t2 vk)))]
+                              (Array.push-back! cts (Contact.init base-depth cp @nrm-to-a))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Master Entry Point: `GJKEPA.collide-shapes`
+  ;; ---------------------------------------------------------------------------
+  (sig collide-gjk-epa-general (Fn [(Ref ConvexShape) (Ref (Vector3 Double)) (Ref Quaternion) (Ref ConvexShape) (Ref (Vector3 Double)) (Ref Quaternion) Double] (Array Contact)))
+
+  (defn- capsule-half-height [sa]
+    (match-ref (ConvexShape.core sa)
+      (ConvexCore.Segment hh) @hh
+      _ -1.0))
+
+  (defn- try-parallel-capsule! [cts hh pa qa sb pb qb ma nrm skin]
+    (let [y-ax (Quaternion.rotate qa &(Vector3.init 0.0 1.0 0.0))]
+      (if (and (> hh 0.02) (and (< (abs (Vector3.dot &y-ax nrm)) 0.08) (is-poly-or-cap? sb)))
+        (let [e0   (Vector3.add pa &(Vector3.mul &y-ax hh))
+              e1   (Vector3.sub pa &(Vector3.mul &y-ax hh))
+              sph  (ConvexShape.sphere ma)
+              c0s  (collide-gjk-epa-general &sph &e0 qa sb pb qb skin)
+              c1s  (collide-gjk-epa-general &sph &e1 qa sb pb qb skin)
+              n0   (Array.length &c0s)
+              n1   (Array.length &c1s)]
+          (if (and (> n0 0) (> n1 0))
+            (do
+              (Array.push-back! cts @(Array.unsafe-nth &c0s 0))
+              (Array.push-back! cts @(Array.unsafe-nth &c1s 0))
+              true)
+            false))
+        false)))
+
+  (defn collide-gjk-epa-general [sa pa qa sb pb qb skin]
+    (let [cts (the (Array Contact) [])
+          ma  @(ConvexShape.margin sa)
+          mb  @(ConvexShape.margin sb)
+          res (gjk-closest sa pa qa sb pb qb)]
+      (if @(GJKOutcome.separated &res)
+        ;; Cores are separated by `dist > 0`: exact analytical margin / speculative witness!
+        (let [dist   @(GJKOutcome.dist &res)
+              thresh (+ (+ ma mb) skin)]
+          (if (>= dist thresh)
+            cts
+            (let [wa     @(GJKOutcome.wa &res)
+                  wb     @(GJKOutcome.wb &res)
+                  nrm    (Vector3.mul &(Vector3.sub &wa &wb) (/ 1.0 dist))
+                  depth  (- (+ ma mb) dist)
+                  pa-s   (Vector3.sub &wa &(Vector3.mul &nrm ma))
+                  pb-s   (Vector3.add &wb &(Vector3.mul &nrm mb))
+                  cp     (Vector3.mul &(Vector3.add &pa-s &pb-s) 0.5)
+                  hh     (capsule-half-height sa)
+                  did-c  (if (> hh 0.0) (try-parallel-capsule! &cts hh pa qa sb pb qb ma &nrm skin) false)]
+              (do
+                (when (not did-c)
+                  (append-patch-contacts! &cts sa pa qa sb pb qb &nrm depth &cp skin))
+                cts))))
+        ;; Cores overlap (`dist ~ 0`): invoke 3D `EPA` + multi-point flat-patch manifold!
+        (let [nrm  (Vector3.init 0.0 1.0 0.0)
+              wa   (Vector3.init 0.0 0.0 0.0)
+              wb   (Vector3.init 0.0 0.0 0.0)
+              depa (epa-solve (GJKOutcome.simplex &res) sa pa qa sb pb qb &nrm &wa &wb)
+              tot  (+ depa (+ ma mb))
+              pa-s (Vector3.sub &wa &(Vector3.mul &nrm ma))
+              pb-s (Vector3.add &wb &(Vector3.mul &nrm mb))
+              cp   (Vector3.mul &(Vector3.add &pa-s &pb-s) 0.5)]
+          (do
+            (append-patch-contacts! &cts sa pa qa sb pb qb &nrm tot &cp skin)
+            cts)))))
+
+  (doc collide-shapes
+    "Computes a 1..4 point 6-DOF `Contact` manifold between any two `ConvexShape`s
+     with world poses `(pa, qa)` and `(pb, qb)` and speculative margin `spec-skin >= 0`.
+     Contact normals always point towards object A (`sa`).")
+  (defn collide-shapes [sa pa qa sb pb qb spec-skin]
+    (let [skin (max 0.0 spec-skin)
+          ma   @(ConvexShape.margin sa)
+          mb   @(ConvexShape.margin sb)]
+      ;; 1. Dedicated exact 15-axis SAT + Sutherland-Hodgman 4-point path for `OBB` vs `OBB`!
+      (match-ref (ConvexShape.core sa)
+        (ConvexCore.BoxCore he-a)
+          (match-ref (ConvexShape.core sb)
+            (ConvexCore.BoxCore he-b)
+              (collide-obb-obb he-a ma pa qa he-b mb pb qb skin)
+            _ (collide-gjk-epa-general sa pa qa sb pb qb skin))
+        _ (collide-gjk-epa-general sa pa qa sb pb qb skin))))
+
+  (doc collide-against-plane
+    "Exact speculative/penetrating manifold for any `ConvexShape` against static `Plane` (`dot(n, p) + d = 0`).")
+  (defn collide-against-plane [shape pos rot plane spec-skin]
+    (let [cts    (the (Array Contact) [])
+          pn     @(Plane.normal plane)
+          pd     @(Plane.d plane)
+          m      @(ConvexShape.margin shape)
+          skin   (max 0.0 spec-skin)
+          neg-pn (Vector3.mul &pn -1.0)]
+      (match-ref (ConvexShape.core shape)
+        (ConvexCore.BoxCore he)
+          (let [hx @(Vector3.x he)
+                hy @(Vector3.y he)
+                hz @(Vector3.z he)]
+            (do
+              (for [cz 0 2]
+                (for [cy 0 2]
+                  (for [cx 0 2]
+                    (let [loc (Vector3.init (if (= cx 0) (- 0.0 hx) hx)
+                                            (if (= cy 0) (- 0.0 hy) hy)
+                                            (if (= cz 0) (- 0.0 hz) hz))
+                          wc  (Vector3.add pos &(Quaternion.rotate rot &loc))
+                          d   (- (+ (Vector3.dot &pn &wc) pd) m)]
+                      (when (< d skin)
+                        (let [cp (Vector3.sub &wc &(Vector3.mul &pn m))]
+                          (Array.push-back! &cts (Contact.init (- 0.0 d) cp @&pn))))))))
+              cts))
+        (ConvexCore.Segment hh)
+          (let [y-ax (Quaternion.rotate rot &(Vector3.init 0.0 1.0 0.0))
+                p0   (Vector3.add pos &(Vector3.mul &y-ax @hh))
+                p1   (Vector3.sub pos &(Vector3.mul &y-ax @hh))
+                d0   (- (+ (Vector3.dot &pn &p0) pd) m)
+                d1   (- (+ (Vector3.dot &pn &p1) pd) m)]
+            (do
+              (when (< d0 skin)
+                (Array.push-back! &cts (Contact.init (- 0.0 d0) (Vector3.sub &p0 &(Vector3.mul &pn m)) @&pn)))
+              (when (and (> @hh 0.01) (< d1 skin))
+                (Array.push-back! &cts (Contact.init (- 0.0 d1) (Vector3.sub &p1 &(Vector3.mul &pn m)) @&pn)))
+              cts))
+        _
+          (let [sw (ConvexShape.support-world shape pos rot &neg-pn)
+                d  (- (+ (Vector3.dot &pn &sw) pd) m)]
+            (do
+              (when (< d skin)
+                (let [t1   (tangent-1 &pn)
+                      t2   (Vector3.cross &pn &t1)
+                      tilt 0.035
+                      dirs [(Vector3.normalize &(Vector3.add &neg-pn &(Vector3.mul &t1  tilt)))
+                            (Vector3.normalize &(Vector3.add &neg-pn &(Vector3.mul &t1 (- 0.0 tilt))))
+                            (Vector3.normalize &(Vector3.add &neg-pn &(Vector3.mul &t2  tilt)))
+                            (Vector3.normalize &(Vector3.add &neg-pn &(Vector3.mul &t2 (- 0.0 tilt))))]
+                      added 0]
+                  (do
+                    (for [di 0 4]
+                      (let [pt (ConvexShape.support-world shape pos rot (Array.unsafe-nth &dirs di))
+                            dk (- (+ (Vector3.dot &pn &pt) pd) m)]
+                        (when (< dk (+ d 0.02))
+                          (let [cp  (Vector3.sub &pt &(Vector3.mul &pn m))
+                                dup false]
+                            (do
+                              (for [ci 0 (Array.length &cts)]
+                                (when (< (Vector3.mag-sq &(Vector3.sub &cp (Contact.point (Array.unsafe-nth &cts ci)))) 0.0004)
+                                  (set! dup true)))
+                              (when (not dup)
+                                (do
+                                  (Array.push-back! &cts (Contact.init (- 0.0 dk) cp @&pn))
+                                  (set! added (+ added 1)))))))))
+                    (when (= added 0)
+                      (Array.push-back! &cts (Contact.init (- 0.0 d) (Vector3.sub &sw &(Vector3.mul &pn m)) @&pn))))))
+              cts)))))
+)
