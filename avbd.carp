@@ -466,25 +466,21 @@
                                                       (set! gw (Vector3.add &gw &(Vector3.mul &rn (* sgn f-n))))
                                                       (accum-rank1! &hw0 &hw1 &hw2 kmaj &rn)))
 
-                                                  ;; Static / Dynamic Coulomb Friction Cone!
+                                                  ;; Static / Dynamic Coulomb Friction Cone (full tangent-plane & |r|^2 angular SPD majorizer)!
                                                   (when (and (> mu 0.0001) (> ft-mag 0.000000000001))
                                                     (let [stick (<= ft-mag f-max)
                                                           ft    (if stick ft-raw (Vector3.mul &ft-raw (/ f-max ft-mag)))
                                                           keff  (if stick kt (* kt (/ f-max ft-mag)))
                                                           kmajt (if (> i-body 0.0) (* 2.0 keff) keff)
-                                                          t-dir (safe-norm &ut &(Vector3.init 1.0 0.0 0.0))
-                                                          rt    (Vector3.cross &r-me &t-dir)]
+                                                          r2-t  (Vector3.mag-sq &r-me)]
                                                       (do
                                                         (set! gx (Vector3.sub &gx &(Vector3.mul &ft sgn)))
-                                                        (if stick
-                                                          (do
-                                                            (accum-iso! &hx0 &hx1 &hx2 kmajt)
-                                                            (accum-rank1! &hx0 &hx1 &hx2 (- 0.0 kmajt) nrm))
-                                                          (accum-rank1! &hx0 &hx1 &hx2 kmajt &t-dir))
+                                                        (accum-iso! &hx0 &hx1 &hx2 kmajt)
+                                                        (accum-rank1! &hx0 &hx1 &hx2 (- 0.0 kmajt) nrm)
                                                         (when (> i-body 0.0)
                                                           (do
-                                                            (set! gw (Vector3.sub &gw &(Vector3.mul &(Vector3.cross &r-me &ft) sgn)))
-                                                            (accum-rank1! &hw0 &hw1 &hw2 kmajt &rt))))))))))
+                                                            (set! gw (Vector3.sub &gw &(Vector3.cross &r-me &(Vector3.mul &ft sgn))))
+                                                            (accum-iso! &hw0 &hw1 &hw2 (* kmajt r2-t)))))))))))
 
                                           (if (or (= kind AVBD_DISTANCE) (or (= kind AVBD_ROPE) (= kind AVBD_SPRING)))
                                             ;; 1, 2, 4. Distance Rod, Unilateral Rope, or Compliant Spring!
