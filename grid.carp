@@ -1,4 +1,4 @@
-(load "geometry.carp")
+(load-once "geometry.carp")
 (use Geometry)
 (use Array)
 (use Double)

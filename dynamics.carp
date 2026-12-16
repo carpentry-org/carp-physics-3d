@@ -1,51 +1,185 @@
-(load "git@github.com:carpentry-org/carp-math@master" "transform.carp")
-(load "Vector.carp")
+;; =============================================================================
+;; carp-physics-3d / dynamics.carp
+;; 6-DOF Rigid-Body Newtonian & Anisotropic 3x3 Lie-Poisson State (`Body`),
+;; Carve-Stable Local CoM Offset (`com-local`), and Symplectic Midpoint
+;; Lie-Poisson Integrator (True Conserved-`L` Dzhanibekov Tumbling!)
+;; =============================================================================
+
+(load-once "../carp-math/transform.carp")
+(load-once "Vector.carp")
 
 (use Vector3)
 (use Double)
 (use Transform)
 (use Quaternion)
 
+(deftemplate cphys-finite-d (Fn [Double] Bool)
+  "bool $NAME(double x)"
+  "$DECL { return isfinite(x) ? true : false; }")
+
 (doc BodyType "defines how a body behaves in the simulation.")
 (deftype BodyType
   (Dynamic [])
-  ;; Affected by forces and collisions
   (Kinematic [])
-  ;; Moved manually, solid, NOT affected by forces
   (Static []))
-;; Immovable, solid
 
-(doc Body "represents the Newtonian state of a physical object.")
-(deftype Body
-  [velocity (Vector3 Double)
-   angular-velocity (Vector3 Double)
-   force (Vector3 Double)
-   torque (Vector3 Double)
-   mass Double
-   inv-mass Double
-   inv-inertia Double
-   ;; Scalar simplification for launchpad
-   restitution Double
-   friction Double
-   damping Double
-   angular-damping Double
-   is-sleeping Bool
-   body-type BodyType])
+(doc Body "represents the 6-DOF Newtonian and 3x3 rotational inertia state of a physical object.")
+(deftype Body [
+  velocity         (Vector3 Double)
+  angular-velocity (Vector3 Double)
+  ang-mom          (Vector3 Double) ;; World-space angular momentum `L_world` (strictly conserved when torque = 0!)
+  com-local        (Vector3 Double) ;; Local CoM offset from geometric center (`(0,0,0)` for centered shapes)
+  force            (Vector3 Double)
+  torque           (Vector3 Double)
+  mass             Double
+  inv-mass         Double
+  inv-inertia      Double           ;; Scalar trace `1/I` (exact for isotropic shapes, mean trace for 3x3 tensors)
+  i-body           (Array Double)   ;; Full 3x3 body-frame CoM inertia tensor (9 doubles, row-major)
+  i-inv-body       (Array Double)   ;; Full 3x3 body-frame inverse inertia tensor (`0` when Static/Kinematic)
+  restitution      Double
+  friction         Double
+  damping          Double
+  angular-damping  Double
+  is-sleeping      Bool
+  body-type        BodyType
+])
 
 (defmodule Body
-  (doc new "creates a new Dynamic body. Mass must be greater than zero.")
+  (defn finite-v3? [v]
+    (and (cphys-finite-d @(Vector3.x v))
+         (and (cphys-finite-d @(Vector3.y v))
+              (cphys-finite-d @(Vector3.z v)))))
+
+  (defn finite-quat? [q]
+    (and (cphys-finite-d @(Quaternion.x q))
+         (and (cphys-finite-d @(Quaternion.y q))
+              (and (cphys-finite-d @(Quaternion.z q))
+                   (cphys-finite-d @(Quaternion.w q))))))
+
+  (doc diag-mat3 "creates a 9-element row-major 3x3 diagonal matrix `[d, 0, 0, 0, d, 0, 0, 0, d]`.")
+  (defn diag-mat3 [d]
+    [d 0.0 0.0
+     0.0 d 0.0
+     0.0 0.0 d])
+
+  (doc mat3-mul-vec "multiplies a 9-element row-major 3x3 matrix `m9` by 3D vector `v`.")
+  (defn mat3-mul-vec [m9 v]
+    (let [vx @(Vector3.x v)
+          vy @(Vector3.y v)
+          vz @(Vector3.z v)]
+      (Vector3.init
+        (+ (* @(Array.unsafe-nth m9 0) vx) (+ (* @(Array.unsafe-nth m9 1) vy) (* @(Array.unsafe-nth m9 2) vz)))
+        (+ (* @(Array.unsafe-nth m9 3) vx) (+ (* @(Array.unsafe-nth m9 4) vy) (* @(Array.unsafe-nth m9 5) vz)))
+        (+ (* @(Array.unsafe-nth m9 6) vx) (+ (* @(Array.unsafe-nth m9 7) vy) (* @(Array.unsafe-nth m9 8) vz))))))
+
+  (doc apply-world-inertia "computes `I_world * omega_world = R * (I_body * (R^T * omega_world))` without allocating a matrix.")
+  (defn apply-world-inertia [rot b omega-world]
+    (let [ib (Body.i-body b)]
+      (if (< (Array.length ib) 9)
+        (let [invi @(Body.inv-inertia b)
+              iso  (if (> invi 0.000000000001) (/ 1.0 invi) 0.0)]
+          (Vector3.mul omega-world iso))
+        (let [irot  (Quaternion.conjugate rot)
+              w-loc (Quaternion.rotate &irot omega-world)
+              l-loc (mat3-mul-vec ib &w-loc)]
+          (Quaternion.rotate rot &l-loc)))))
+
+  (doc apply-world-inv-inertia "computes `I_world^-1 * v_world = R * (I_body^-1 * (R^T * v_world))` (`0` for Static/Kinematic).")
+  (defn apply-world-inv-inertia [rot b v-world]
+    (match-ref (Body.body-type b)
+      (BodyType.Dynamic)
+        (let [iinv (Body.i-inv-body b)]
+          (if (< (Array.length iinv) 9)
+            (Vector3.mul v-world @(Body.inv-inertia b))
+            (let [irot  (Quaternion.conjugate rot)
+                  v-loc (Quaternion.rotate &irot v-world)
+                  w-loc (mat3-mul-vec iinv &v-loc)]
+              (Quaternion.rotate rot &w-loc))))
+      _ (Vector3.init 0.0 0.0 0.0)))
+
+  (doc quat-step-world "applies exact Lie-group exponential map `exp(0.5 * dt * omega_world) * q`.")
+  (defn quat-step-world [q omega-world dt]
+    (if (or (not (finite-v3? omega-world)) (not (cphys-finite-d dt)))
+      @q
+      (let [wm (Vector3.mag omega-world)]
+        (if (or (not (cphys-finite-d wm)) (< wm 0.000000000001))
+          @q
+          (let [ax  (Vector3.mul omega-world (/ 1.0 wm))
+                ang (Double.clamp -1.57079632679 1.57079632679 (* wm dt))
+                dq  (Quaternion.from-axis-angle ax ang)]
+            (Quaternion.normalize &(Quaternion.mul &dq q)))))))
+
+  (doc quat-error-vec3 "returns world-space rotation vector carrying `rot-b` onto `rot-a * rel-rot` (shortest hemisphere).")
+  (defn quat-error-vec3 [rot-a rot-b rel-rot]
+    (let [qtarg (Quaternion.mul rot-a rel-rot)
+          qerr0 (Quaternion.mul &qtarg &(Quaternion.conjugate rot-b))
+          sgn   (if (< @(Quaternion.w &qerr0) 0.0) -1.0 1.0)
+          qx    (* sgn @(Quaternion.x &qerr0))
+          qy    (* sgn @(Quaternion.y &qerr0))
+          qz    (* sgn @(Quaternion.z &qerr0))
+          qw    (Double.clamp 0.0 1.0 (* sgn @(Quaternion.w &qerr0)))
+          qv    (Vector3.init qx qy qz)
+          vm    (Vector3.mag &qv)]
+      (if (< vm 0.00000001)
+        (Vector3.init 0.0 0.0 0.0)
+        (let [ang (* 2.0 (Double.atan2 vm qw))]
+          (Vector3.mul &qv (/ ang vm))))))
+
+  (doc ensure-ang-mom! "resyncs `ang-mom = I_world * angular-velocity` if `angular-velocity` was mutated directly by a caller.")
+  (defn ensure-ang-mom! [rot b]
+    (let [l-exp (apply-world-inertia rot b (Body.angular-velocity b))
+          diff  (Vector3.sub (Body.ang-mom b) &l-exp)
+          scale (max 1.0 (Vector3.mag &l-exp))]
+      (when (> (Vector3.mag &diff) (* 0.000001 scale))
+        (Body.set-ang-mom! b l-exp))))
+
+  (doc new "creates a new Dynamic body with isotropic scalar inertia (backwards-compatible 6-arg constructor).")
   (defn new [mass restitution friction damping ang-damping inertia]
-    (let [safe-mass (max mass 0.0001)
+    (let [safe-mass    (max mass 0.0001)
           safe-inertia (max inertia 0.0001)
-          d (Double.clamp 0.0 1.0 damping)
-          ad (Double.clamp 0.0 1.0 ang-damping)]
+          inv-i        (/ 1.0 safe-inertia)
+          d            (Double.clamp 0.0 1.0 damping)
+          ad           (Double.clamp 0.0 1.0 ang-damping)]
       (Body.init (Vector3.init 0.0 0.0 0.0)
+                 (Vector3.init 0.0 0.0 0.0)
+                 (Vector3.init 0.0 0.0 0.0)
                  (Vector3.init 0.0 0.0 0.0)
                  (Vector3.init 0.0 0.0 0.0)
                  (Vector3.init 0.0 0.0 0.0)
                  safe-mass
                  (/ 1.0 safe-mass)
-                 (/ 1.0 safe-inertia)
+                 inv-i
+                 (diag-mat3 safe-inertia)
+                 (diag-mat3 inv-i)
+                 restitution
+                 friction
+                 d
+                 ad
+                 false
+                 (BodyType.Dynamic))))
+
+  (doc new-tensor "creates a Dynamic body with local CoM offset `com-local` and full 3x3 `i-body9` / `i-inv9` inertia tensors.")
+  (defn new-tensor [mass com-local i-body9 i-inv9 restitution friction damping ang-damping]
+    (let [safe-mass (max mass 0.000001)
+          ib        (if (= (Array.length i-body9) 9) @i-body9 (diag-mat3 1.0))
+          iinv      (if (= (Array.length i-inv9) 9)  @i-inv9  (diag-mat3 1.0))
+          tr-inv    (/ (+ @(Array.unsafe-nth &iinv 0)
+                       (+ @(Array.unsafe-nth &iinv 4)
+                          @(Array.unsafe-nth &iinv 8)))
+                       3.0)
+          d         (Double.clamp 0.0 1.0 damping)
+          ad        (Double.clamp 0.0 1.0 ang-damping)]
+      (Body.init (Vector3.init 0.0 0.0 0.0)
+                 (Vector3.init 0.0 0.0 0.0)
+                 (Vector3.init 0.0 0.0 0.0)
+                 @com-local
+                 (Vector3.init 0.0 0.0 0.0)
+                 (Vector3.init 0.0 0.0 0.0)
+                 safe-mass
+                 (/ 1.0 safe-mass)
+                 (max 0.0 tr-inv)
+                 ib
+                 iinv
                  restitution
                  friction
                  d
@@ -59,9 +193,13 @@
                (Vector3.init 0.0 0.0 0.0)
                (Vector3.init 0.0 0.0 0.0)
                (Vector3.init 0.0 0.0 0.0)
+               (Vector3.init 0.0 0.0 0.0)
+               (Vector3.init 0.0 0.0 0.0)
                0.0
                0.0
                0.0
+               (diag-mat3 0.0)
+               (diag-mat3 0.0)
                restitution
                friction
                1.0
@@ -75,15 +213,25 @@
                (Vector3.init 0.0 0.0 0.0)
                (Vector3.init 0.0 0.0 0.0)
                (Vector3.init 0.0 0.0 0.0)
+               (Vector3.init 0.0 0.0 0.0)
+               (Vector3.init 0.0 0.0 0.0)
                0.0
                0.0
                0.0
+               (diag-mat3 0.0)
+               (diag-mat3 0.0)
                restitution
                friction
                1.0
                1.0
                false
                (BodyType.Static)))
+
+  (doc set-omega-with-rot! "sets world-space `angular-velocity` and computes matching `ang-mom = R * I_body * R^T * omega`.")
+  (defn set-omega-with-rot! [b rot omega-world]
+    (do
+      (Body.set-angular-velocity! b @omega-world)
+      (Body.set-ang-mom! b (apply-world-inertia rot b omega-world))))
 
   (doc apply-force! "adds a continuous force to the body (Dynamic only).")
   (defn apply-force! [b f]
@@ -103,7 +251,7 @@
           (Body.set-is-sleeping! b false))
       _ ()))
 
-  (doc apply-impulse! "adds an instantaneous velocity change to the body.")
+  (doc apply-impulse! "adds an instantaneous linear velocity change to the body.")
   (defn apply-impulse! [b impulse]
     (match-ref (Body.body-type b)
       (BodyType.Dynamic)
@@ -113,43 +261,55 @@
             (Body.set-is-sleeping! b false)))
       _ ()))
 
-  (doc apply-angular-impulse! "adds an instantaneous angular velocity change.")
-  (defn apply-angular-impulse! [b impulse]
+  (doc apply-angular-impulse-rot! "adds an instantaneous world-space angular momentum impulse using orientation `rot` and 3x3 `i-inv-body`.")
+  (defn apply-angular-impulse-rot! [b rot impulse]
     (match-ref (Body.body-type b)
       (BodyType.Dynamic)
-        (let [dw (Vector3.mul impulse @(Body.inv-inertia b))]
-          (do
-            (Body.set-angular-velocity! b
-                                        (Vector3.add (Body.angular-velocity b)
-                                                     &dw))
-            (Body.set-is-sleeping! b false)))
-      _ ())))
+        (do
+          (ensure-ang-mom! rot b)
+          (let [l-new (Vector3.add (Body.ang-mom b) impulse)
+                w-new (apply-world-inv-inertia rot b &l-new)]
+            (do
+              (Body.set-ang-mom! b l-new)
+              (Body.set-angular-velocity! b w-new)
+              (Body.set-is-sleeping! b false))))
+      _ ()))
+
+  (doc apply-angular-impulse! "adds an instantaneous angular impulse (assumes identity frame when called without Transform).")
+  (defn apply-angular-impulse! [b impulse]
+    (let [q-id (Quaternion.identity)]
+      (apply-angular-impulse-rot! b &q-id impulse)))
+)
 
 (defmodule Integrator
-  (defn- integrate! [t b accel ang-accel dt]
-    (let [;; 1. Linear Integration
-          damped-v (Vector3.mul (Body.velocity b) (pow @(Body.damping b) dt))
-          new-v (Vector3.add &damped-v &(Vector3.mul accel dt))
-          ;; 2. Angular Integration
-          damped-w (Vector3.mul (Body.angular-velocity b)
-                                (pow @(Body.angular-damping b) dt))
-          new-w (Vector3.add &damped-w &(Vector3.mul ang-accel dt))
-          ;; 3. State Update
-          dp (Vector3.mul &new-v dt)
-          ;; Quaternion Integration: q_new = normalize(q_old + 0.5 * w_quat * q_old * dt)
-          q-old @(Transform.rotation t)
-          w-quat (Quaternion.init @(Vector3.x &new-w)
-                                  @(Vector3.y &new-w)
-                                  @(Vector3.z &new-w)
-                                  0.0)
-          q-dot (Quaternion.mul-raw &w-quat &q-old)
-          q-new (Quaternion.normalize
-            &(Quaternion.add &q-old &(Quaternion.scale &q-dot (* 0.5 dt))))]
-      (do
-        (Body.set-velocity! b new-v)
-        (Body.set-angular-velocity! b new-w)
-        (Transform.set-position! t (Vector3.add (Transform.position t) &dp))
-        (Transform.set-rotation! t q-new))))
+  ;; Symplectic Midpoint Lie-Poisson 6-DOF Substep!
+  ;; Strictly conserves `|L_world|` when `angular-damping == 1.0` & `torque == 0`,
+  ;; naturally reproducing spontaneous 180-deg Dzhanibekov intermediate-axis flips!
+  (defn- integrate! [t b accel torque dt]
+    (let [damped-v (Vector3.mul (Body.velocity b) (pow @(Body.damping b) dt))
+          new-v    (Vector3.add &damped-v &(Vector3.mul accel dt))
+          dp       (Vector3.mul &new-v dt)
+          p-new    (Vector3.add (Transform.position t) &dp)
+          damped-l (Vector3.mul (Body.ang-mom b) (pow @(Body.angular-damping b) dt))
+          l1       (Vector3.add &damped-l &(Vector3.mul torque dt))
+          q0       (Transform.rotation t)
+          ;; Stage 1: evaluate omega at start orientation q0 -> advance to midpoint q_mid
+          w0       (Body.apply-world-inv-inertia q0 b &l1)
+          q-mid    (Body.quat-step-world q0 &w0 (* 0.5 dt))
+          ;; Stage 2: evaluate omega at midpoint q_mid -> advance full step q1
+          w-mid    (Body.apply-world-inv-inertia &q-mid b &l1)
+          q1       (Body.quat-step-world q0 &w-mid dt)
+          w1       (Body.apply-world-inv-inertia &q1 b &l1)]
+      (when (and (Body.finite-v3? &new-v)
+                 (and (Body.finite-v3? &p-new)
+                      (and (Body.finite-v3? &l1)
+                           (and (Body.finite-quat? &q1) (Body.finite-v3? &w1)))))
+        (do
+          (Body.set-velocity! b new-v)
+          (Body.set-ang-mom! b l1)
+          (Body.set-angular-velocity! b w1)
+          (Transform.set-position! t p-new)
+          (Transform.set-rotation! t q1)))))
 
   (doc step-custom!
     "advances the simulation state by dt using a custom sub-step size.
@@ -159,14 +319,15 @@ Only integrates bodies of type Dynamic that are not sleeping.")
       (BodyType.Dynamic)
         (if @(Body.is-sleeping b)
           ()
-          (let-do [accum (min dt 0.1)
-                   accel (Vector3.mul (Body.force b) @(Body.inv-mass b))
-                   ang-accel (Vector3.mul (Body.torque b) @(Body.inv-inertia b))]
-            (do
+          (do
+            (Body.ensure-ang-mom! (Transform.rotation t) b)
+            (let-do [accum  (min dt 0.1)
+                     accel  (Vector3.mul (Body.force b) @(Body.inv-mass b))
+                     torque @(Body.torque b)]
               (while (> accum 0.0)
                 (let [this-dt (min accum sub-step-size)]
                   (do
-                    (integrate! t b &accel &ang-accel this-dt)
+                    (integrate! t b &accel &torque this-dt)
                     (set! accum (- accum this-dt)))))
               (Body.set-force! b (Vector3.init 0.0 0.0 0.0))
               (Body.set-torque! b (Vector3.init 0.0 0.0 0.0)))))
@@ -174,4 +335,5 @@ Only integrates bodies of type Dynamic that are not sleeping.")
 
   (doc step!
     "advances the simulation state by dt using a default 60Hz sub-step size.")
-  (defn step! [t b dt] (step-custom! t b dt 0.01666)))
+  (defn step! [t b dt] (step-custom! t b dt 0.01666))
+)

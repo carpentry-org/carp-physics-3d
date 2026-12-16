@@ -3,7 +3,8 @@
 A consolidated Physics Library suite for the Carp programming language.
 
 ## Modules Included
-- **[AVBD (6-DOF CPU + WebGPU WGSL)](#avbd)**: Augmented Vertex Block Descent (`avbd.carp`, `avbd_wgsl.carp`, `avbd_wgpu.h`) — `10,000:1` mass ratios, static/dynamic Coulomb friction cones, and Distance / Rope / Ball-Socket / Spring constraints on CPU & GPU!
+- **[AVBD (6-DOF 3x3 Anisotropic CPU + WebGPU WGSL)](#avbd)**: Augmented Vertex Block Descent (`avbd.carp`, `avbd_wgsl.carp`, `avbd_wgpu.h`) — full `3×3` world-space inertia tensors + Lie–Poisson Dzhanibekov prediction, carve-stable `com-local` anchors, `10,000:1` mass ratios, static/dynamic Coulomb friction cones, and Contact / Distance / Rope / Ball-Socket / Spring / Weld / Hinge-Motor / Slider-Motor + breakable constraints!
+- **[Joints (3x3 Delassus Constraints & Motors)](#avbd)**: Geometric-center-anchored `Weld`, `Ball`, `Hinge + Rotary Motor`, and `Slider + Linear Motor` bilateral & breakable joint solver (`joints.carp`).
 - **[BVH (Dynamic Fat-AABB SAH Tree)](#bvh--gjkepa)**: Flat pool-allocated incremental Bounding Volume Hierarchy (`bvh.carp`) with `O(1)` in-margin moves, `SAH` + AVL tree rotations, `O(log N)` infinite-range ordered raycasts, and 6-plane frustum culling.
 - **[GJKEPA (Universal 6-DOF Convex Narrowphase)](#bvh--gjkepa)**: Support-map Voronoi `GJK` + 3D `EPA` + 15-axis `OBB-OBB` Sutherland-Hodgman face clipping (`gjk_epa.carp`) for oriented `Sphere`, `Capsule`, `OBB`, `Cylinder`, `Cone`, and arbitrary `ConvexHull`s.
 - **[Collision](#collision)**: See module documentation below.
@@ -29,17 +30,20 @@ That pulls in every module. A single one can be loaded on its own:
 
 `carp-physics-3d` includes a **pure-Carp 6-DOF CPU `AVBD` solver** (`avbd.carp`), a **composable 4-pass WebGPU / WGSL `AVBD` compute backend** (`avbd_wgsl.carp` + `avbd_wgpu.h`), an **incremental Dynamic Fat-AABB `SAH BVH`** (`bvh.carp`), and a **universal Support-Map `GJK + EPA + Sutherland-Hodgman` convex narrowphase** (`gjk_epa.carp`):
 
-- **Per-Body `3×3` Linear SPD + `3×3` Angular Lever-Arm SPD Block Coordinate Descent** (`AVBD.solve-spd-3x3`) with CSR adjacency indexing (`O(N + M)`).
+- **Per-Body Coupled `6×6` Linear-Angular SPD Schur-Complement Solver** (`AVBD.solve-spd-3x3` + `3×3` anisotropic rotated world inertia $\mathbf{R}\mathbf{I}_{\text{body}}\mathbf{R}^T / \Delta t^2$ + `H_xθ` lever-arm cross-coupling) recovering exact Huygens–Steiner parallel-axis inertia $\mathbf{I}_{\text{pivot}} = \mathbf{I}_{\text{CoM}} + m(\|\mathbf{r}\|^2\mathbf{I} - \mathbf{r}\mathbf{r}^T)$ on off-center `com-local` bodies with CSR adjacency indexing (`O(N + M)`).
 - **Augmented Lagrangian Dual Multiplier & Penalty Ramp** (`lambda`, `kappa *= 2.5`) supporting **`1000:1+` heavy-on-light mass stacks** and **heavy wrecking balls hanging from light chains** without explosion or sag.
 - **Exact Static & Dynamic Coulomb Friction Cones** (flat blocks park static on slopes with `< 1 mm` drift while spheres roll cleanly via `r × f_t` torque).
 - **Dynamic Fat-AABB `BVH` (`bvh.carp`)**: `O(1)` sub-margin moves, branch-and-bound `SAH` insertion + AVL balancing, `O(log N)` ordered raycasts, and 6-plane frustum culling.
 - **Universal 6-DOF Convex Narrowphase (`gjk_epa.carp`)**: `Sphere`, `Capsule`, `OBB`, `Cylinder`, `Cone`, and `ConvexHull` collisions via Voronoi `GJK` + `EPA` + 15-axis `OBB-OBB` face clipping.
-- **Constraint Zoo**:
+- **Constraint Zoo (+ Converged Dual-Force Fracture via `AVBD.set-break-thresholds!`)**:
   - `AVBD_CONTACT` (`AVBD.push-contacts!` directly from narrowphase `ContactSet`s)
   - `AVBD_DISTANCE` (`AVBD.make-distance` bilateral rod / bone)
   - `AVBD_ROPE` (`AVBD.make-rope` unilateral slack tether / grapple cable)
   - `AVBD_BALL_SOCKET` (`AVBD.make-ball-socket` 3-DOF point anchor)
   - `AVBD_SPRING` (`AVBD.make-spring` unconditionally stable compliant spring / muscle)
+  - `AVBD_WELD` (`AVBD.make-weld-at-world` 6-DOF rigid weld)
+  - `AVBD_HINGE` (`AVBD.make-hinge-at-world` + `AVBD.set-motor!` 5-DOF axle + torque-clamped rotary motor)
+  - `AVBD_SLIDER` (`AVBD.make-slider-at-world` + `AVBD.set-motor!` 5-DOF prismatic rail + `[min..max]` travel stops + force-clamped linear piston motor)
 - **Composable WebGPU Backend (`AVBDWGSL`)**:
   - `(AVBDWGSL.shader-with-sdf custom-sdf-wgsl)` wraps any engine's `fn avbd_world_sdf(p: vec3<f32>) -> f32` (such as a toroidal `32³` voxel chunk SDF!) into a ready-to-dispatch 4-pass WGSL compute pipeline (`cs_predict`, `cs_sweep`, `cs_dual`, `cs_finalize`).
 

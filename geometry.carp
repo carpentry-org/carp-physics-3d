@@ -1,4 +1,4 @@
-(load "Vector.carp")
+(load-once "Vector.carp")
 (use Vector3)
 (use Double)
 

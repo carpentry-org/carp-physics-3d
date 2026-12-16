@@ -10,7 +10,7 @@
 ;;  - Direct Carp <-> WebGPU sync/async bridge via `avbd_wgpu.h`
 ;; =============================================================================
 
-(load "avbd.carp")
+(load-once "avbd.carp")
 (relative-include "avbd_wgpu.h")
 
 (register-type AvbdGPU)

@@ -11,7 +11,7 @@
 ;;    and 6-plane Gribb-Hartmann `query-frustum-into!`
 ;; =============================================================================
 
-(load "geometry.carp")
+(load-once "geometry.carp")
 (use Geometry)
 (use Vector3)
 (use Double)

@@ -1,21 +1,44 @@
-(load "git@github.com:carpentry-org/carp-math@master" "transform.carp")
-(load "dynamics.carp")
+;; =============================================================================
+;; carp-physics-3d / rigidbody.carp
+;; Unified 6-DOF Spatial (`Transform`, CoM-centered) + Physical (`Body`, 3x3
+;; Lie-Poisson Inertia & Carve-Stable `com-local`) Component
+;; =============================================================================
 
+(load-once "../carp-math/transform.carp")
+(load-once "dynamics.carp")
+
+(use Vector3)
+(use Double)
 (use Transform)
+(use Quaternion)
 (use Body)
 (use Integrator)
 
 (doc RigidBody
-  "unifies spatial state (Transform) and physical behavior (Body) into a single component.")
+  "unifies spatial state (Transform at physical Center of Mass) and physical behavior (Body) into a single component.")
 (deftype RigidBody [transform Transform
                     body Body])
 
 (defmodule RigidBody
-  (doc new "creates a dynamic RigidBody with mass and physical properties.")
+  (doc new "creates a dynamic RigidBody with isotropic scalar inertia.")
   (defn new [pos rot mass restitution friction damping ang-damping inertia]
     (RigidBody.init
       (Transform.init pos rot (Vector3.init 1.0 1.0 1.0))
       (Body.new mass restitution friction damping ang-damping inertia)))
+
+  (doc new-tensor "creates a dynamic RigidBody at CoM `com-pos` with local CoM offset `com-local` and full 3x3 `i-body9` / `i-inv9` inertia.")
+  (defn new-tensor [com-pos com-local rot mass i-body9 i-inv9 restitution friction damping ang-damping]
+    (RigidBody.init
+      (Transform.init com-pos (Quaternion.normalize &rot) (Vector3.init 1.0 1.0 1.0))
+      (Body.new-tensor mass com-local i-body9 i-inv9 restitution friction damping ang-damping)))
+
+  (doc from-geom-pose "creates a dynamic RigidBody placed by its geometric center `geom-pos` (`com_pos = geom_pos + rot * com_local`).")
+  (defn from-geom-pose [geom-pos com-local rot mass i-body9 i-inv9 restitution friction damping ang-damping]
+    (let [qn   (Quaternion.normalize rot)
+          cwld (Vector3.add geom-pos &(Quaternion.rotate &qn com-local))]
+      (RigidBody.init
+        (Transform.init cwld qn (Vector3.init 1.0 1.0 1.0))
+        (Body.new-tensor mass com-local i-body9 i-inv9 restitution friction damping ang-damping))))
 
   (doc static "creates an immovable RigidBody at a fixed position.")
   (defn static [pos rot restitution friction]
@@ -23,12 +46,47 @@
       (Transform.init pos rot (Vector3.init 1.0 1.0 1.0))
       (Body.static restitution friction)))
 
+  (doc static-with-com "creates an immovable RigidBody placed by geometric center `geom-pos` with local CoM `com-local`.")
+  (defn static-with-com [geom-pos com-local rot restitution friction]
+    (let [qn   (Quaternion.normalize rot)
+          cwld (Vector3.add geom-pos &(Quaternion.rotate &qn com-local))
+          b    (Body.static restitution friction)]
+      (do
+        (Body.set-com-local! &b @com-local)
+        (RigidBody.init (Transform.init cwld qn (Vector3.init 1.0 1.0 1.0)) b))))
+
   (doc kinematic
     "creates a RigidBody that is moved manually but participates in collisions.")
   (defn kinematic [pos rot restitution friction]
     (RigidBody.init
       (Transform.init pos rot (Vector3.init 1.0 1.0 1.0))
       (Body.kinematic restitution friction)))
+
+  (doc geometric-center "returns the world-space geometric center `com_pos - rot * com_local` (invariant under voxel carving / CoM shifts!).")
+  (defn geometric-center [rb]
+    (let [t   (RigidBody.transform rb)
+          b   (RigidBody.body rb)
+          off (Quaternion.rotate (Transform.rotation t) (Body.com-local b))]
+      (Vector3.sub (Transform.position t) &off)))
+
+  (doc world-point-from-geom "maps a geometric-center-relative local anchor `geom-local` into world space.")
+  (defn world-point-from-geom [rb geom-local]
+    (let [t    (RigidBody.transform rb)
+          b    (RigidBody.body rb)
+          relc (Vector3.sub geom-local (Body.com-local b))]
+      (Vector3.add (Transform.position t) &(Quaternion.rotate (Transform.rotation t) &relc))))
+
+  (doc apply-world-inv-inertia "applies `R * I_inv_body * R^T` to world vector `v-world`.")
+  (defn apply-world-inv-inertia [rb v-world]
+    (Body.apply-world-inv-inertia (Transform.rotation (RigidBody.transform rb))
+                                  (RigidBody.body rb)
+                                  v-world))
+
+  (doc set-omega! "sets world-space angular velocity and synchronizes `ang-mom = R * I_body * R^T * omega`.")
+  (defn set-omega! [rb omega-world]
+    (let [rot (Transform.rotation (RigidBody.transform rb))
+          b   (RigidBody.body rb)]
+      (Body.set-omega-with-rot! b rot omega-world)))
 
   (doc step! "advances the physical simulation of the RigidBody by dt.")
   (defn step! [rb dt]
@@ -48,27 +106,26 @@
     (let [b (RigidBody.body rb)]
       (do (Body.apply-force! b f) (RigidBody.set-body! rb @b))))
 
-  (doc apply-torque!
-    "proxy to apply a continuous torque to the underlying body.")
+  (doc apply-torque! "proxy to apply a continuous torque to the underlying body.")
   (defn apply-torque! [rb t]
     (let [b (RigidBody.body rb)]
       (do (Body.apply-torque! b t) (RigidBody.set-body! rb @b))))
 
-  (doc apply-impulse!
-    "proxy to apply an instantaneous impulse to the underlying body.")
+  (doc apply-impulse! "proxy to apply an instantaneous linear impulse to the underlying body.")
   (defn apply-impulse! [rb impulse]
     (let [b (RigidBody.body rb)]
       (do (Body.apply-impulse! b impulse) (RigidBody.set-body! rb @b))))
 
-  (doc apply-angular-impulse! "proxy to apply an instantaneous angular impulse.")
+  (doc apply-angular-impulse! "proxy to apply an instantaneous world-space angular impulse using the full 3x3 rotated inertia tensor.")
   (defn apply-angular-impulse! [rb impulse]
-    (let [b (RigidBody.body rb)]
-      (do (Body.apply-angular-impulse! b impulse) (RigidBody.set-body! rb @b))))
+    (let [rot (Transform.rotation (RigidBody.transform rb))
+          b   (RigidBody.body rb)]
+      (Body.apply-angular-impulse-rot! b rot impulse)))
 
-  (doc position "returns a reference to the transform's position.")
+  (doc position "returns a reference to the transform's CoM position.")
   (defn position [rb] (Transform.position (RigidBody.transform rb)))
 
-  (doc set-position! "sets the transform's position directly.")
+  (doc set-position! "sets the transform's CoM position directly.")
   (defn set-position! [rb pos]
     (Transform.set-position! (RigidBody.transform rb) pos))
 
@@ -77,4 +134,5 @@
 
   (doc set-rotation! "sets the transform's rotation directly.")
   (defn set-rotation! [rb rot]
-    (Transform.set-rotation! (RigidBody.transform rb) rot)))
+    (Transform.set-rotation! (RigidBody.transform rb) rot))
+)

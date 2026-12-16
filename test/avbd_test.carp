@@ -164,5 +164,70 @@
               (set! state (Test.assert-true &state (< rope-d 2.03)
                             "Unilateral Rope: 100:1 wrecking ball stretches rope < 1.5%"))))))
 
+      ;; -----------------------------------------------------------------------
+      ;; 5. Anisotropic 3x3 Lie-Poisson Dzhanibekov Flip + 500:1 Motorized Hinge,
+      ;;    Prismatic Slider Piston & Breakable Weld in `AVBD`!
+      ;; -----------------------------------------------------------------------
+      (let [i-th   [0.25 0.0 0.0  0.0 1.20 0.0  0.0 0.0 2.40]
+            inv-th [4.00 0.0 0.0  0.0 (/ 1.0 1.20) 0.0  0.0 0.0 (/ 1.0 2.40)]
+            rb-dz  (RigidBody.new-tensor (Vector3.init 0.0 0.0 0.0) &(Vector3.init 0.0 0.0 0.0)
+                                         (Quaternion.identity) 2.0 &i-th &inv-th 0.5 0.3 1.0 1.0)
+            _      (RigidBody.set-omega! &rb-dz &(Vector3.init 0.10 6.0 0.08))
+            l0     @(Body.ang-mom (RigidBody.body &rb-dz))
+            lm0    (Vector3.mag &l0)
+            lhat   (Vector3.normalize &l0)
+            dz-arr [rb-dz]
+            no-c   (the (Array AVBDConstraint) [])
+            min-d  1.0]
+        (do
+          (for [s 0 420]
+            (do
+              (AVBD.step! &dz-arr &no-c 0.01 4)
+              (let [ey-w (Quaternion.rotate (RigidBody.rotation (Array.unsafe-nth &dz-arr 0)) &(Vector3.init 0.0 1.0 0.0))
+                    d    (Vector3.dot &ey-w &lhat)]
+                (when (< d min-d) (set! min-d d)))))
+          (let [lm1 (Vector3.mag (Body.ang-mom (RigidBody.body (Array.unsafe-nth &dz-arr 0))))]
+            (do
+              (set! state (Test.assert-true &state (< min-d -0.85)
+                            "3x3 Lie-Poisson AVBD: asymmetric T-handle executes spontaneous 180-deg Dzhanibekov flip!"))
+              (set! state (Test.assert-true &state (< (abs (- lm0 lm1)) 0.000001)
+                            "3x3 Lie-Poisson AVBD: |L_world| conserved to < 1e-6 across 420 steps!"))))))
+
+      ;; 5b. 500:1 Motorized Hinge + Prismatic Slider Piston + Breakable Weld
+      (let [stator (RigidBody.static (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.2 0.5)
+            rotor  (RigidBody.from-geom-pose &(Vector3.init 1.0 0.0 0.0) &(Vector3.init 0.5 0.0 0.0)
+                                             &(Quaternion.identity) 500.0
+                                             &[200.0 0.0 0.0  0.0 250.0 0.0  0.0 0.0 250.0]
+                                             &[0.005 0.0 0.0  0.0 0.004 0.0  0.0 0.0 0.004]
+                                             0.2 0.5 1.0 1.0)
+            piston (RigidBody.new (Vector3.init 0.0 -2.0 0.0) (Quaternion.identity)
+                                  10.0 0.2 0.3 1.0 1.0 2.0)
+            glass  (RigidBody.new (Vector3.init 0.0 3.0 0.0) (Quaternion.identity)
+                                  50.0 0.2 0.3 1.0 1.0 5.0)
+            mbods  [stator rotor piston glass]
+            jh     (AVBD.make-hinge-at-world  &mbods 0 1 &(Vector3.init 0.0 0.0 0.0) &(Vector3.init 0.0 0.0 1.0) 50000.0)
+            js     (AVBD.make-slider-at-world &mbods 0 2 &(Vector3.init 0.0 -2.0 0.0) &(Vector3.init 1.0 0.0 0.0) -0.5 0.8 25000.0)
+            jw     (AVBD.make-weld-at-world   &mbods 0 3 &(Vector3.init 0.0 3.0 0.0) 25000.0)]
+        (do
+          (AVBD.set-motor! &jh 3.0 4000.0)
+          (AVBD.set-motor! &js 4.0 800.0)
+          (AVBD.set-break-thresholds! &jw 200.0 0.0) ;; snaps under 50 kg * 20 m/s^2 = 1000 N > 200 N!
+          (let [mcons [jh js jw]]
+            (do
+              (for [s 0 35]
+                (do
+                  (RigidBody.apply-force! (Array.unsafe-nth &mbods 3) &(Vector3.init 0.0 -1000.0 0.0))
+                  (AVBD.step! &mbods &mcons 0.01 10)))
+              (let [wz-rot @(Vector3.z (Body.angular-velocity (RigidBody.body (Array.unsafe-nth &mbods 1))))
+                    px-pis @(Vector3.x (RigidBody.position (Array.unsafe-nth &mbods 2)))
+                    w-brk  @(AVBDConstraint.broken (Array.unsafe-nth &mcons 2))]
+                (do
+                  (set! state (Test.assert-true &state (> wz-rot 0.95)
+                                "AVBD Hinge Motor: spins 500 kg off-center com-local rotor smoothly around Z axle!"))
+                  (set! state (Test.assert-true &state (and (> px-pis 0.65) (< px-pis 0.85))
+                                "AVBD Slider Motor + Stop: drives piston along +X and halts cleanly at max_limit=0.80 m!"))
+                  (set! state (Test.assert-true &state w-brk
+                                "AVBD Breakable Weld: snaps cleanly when converged dual load exceeds break-force!"))))))))
+
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))
