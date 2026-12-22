@@ -229,5 +229,67 @@
                   (set! state (Test.assert-true &state w-brk
                                 "AVBD Breakable Weld: snaps cleanly when converged dual load exceeds break-force!"))))))))
 
+      ;; 5c. `PhysicsJoints` Preloaded Poppet Valve (`Slider+Spring`), Flapper (`Hinge+Spring+Stops`), & Crank-Slider (`Distance` Connecting Rod)!
+      (let [seat   (RigidBody.static (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.2 0.3)
+            poppet (RigidBody.new (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 1.0 0.2 0.3 0.4 0.4 0.4)
+            jpop   (PhysicsJoints.create-at-world PHYS_JOINT_SLIDER &seat &poppet
+                     &(Vector3.init 0.0 0.0 0.0) &(Vector3.init 0.0 1.0 0.0) 0.0 0.5 0.0 0.0)]
+        (do
+          ;; Preload `spring-rest = -0.10 m` with `k = 500 N/m` -> cracking force `F_crack = 50.0 N`!
+          (PhysicsJoints.set-spring! &jpop 500.0 25.0 -0.10)
+          ;; Sub-cracking `30 N < 50 N` keeps poppet seated airtight at `y == 0`!
+          (for [s 0 25]
+            (do
+              (RigidBody.apply-force! &poppet &(Vector3.init 0.0 30.0 0.0))
+              (ignore (PhysicsJoints.solve-pair! &jpop &seat &poppet 0.005 6 false))
+              (RigidBody.step! &poppet 0.005)))
+          (let [y-sub @(Vector3.y (RigidBody.position &poppet))]
+            (do
+              ;; Over-cracking `90 N > 50 N` lifts poppet open (`y ~ (90 - 50) / 500 = +0.08 m`)!
+              (for [s 0 60]
+                (do
+                  (RigidBody.apply-force! &poppet &(Vector3.init 0.0 90.0 0.0))
+                  (ignore (PhysicsJoints.solve-pair! &jpop &seat &poppet 0.005 6 false))
+                  (RigidBody.step! &poppet 0.005)))
+              (let [y-open @(Vector3.y (RigidBody.position &poppet))]
+                (do
+                  ;; Dropping pressure back to `0 N` snaps poppet back onto the `y == 0` seat!
+                  (for [s 0 60]
+                    (do
+                      (ignore (PhysicsJoints.solve-pair! &jpop &seat &poppet 0.005 6 false))
+                      (RigidBody.step! &poppet 0.005)))
+                  (let [y-reseat @(Vector3.y (RigidBody.position &poppet))]
+                    (do
+                      (set! state (Test.assert-true &state (< (abs y-sub) 0.002)
+                                    "PhysicsJoints Preloaded Slider+Spring: stays seated (<2mm) below cracking pressure (30 N < 50 N)!"))
+                      (set! state (Test.assert-true &state (and (> y-open 0.055) (< y-open 0.11))
+                                    "PhysicsJoints Preloaded Slider+Spring: cracks open cleanly (~0.08 m) above cracking pressure (90 N > 50 N)!"))
+                      (set! state (Test.assert-true &state (< (abs y-reseat) 0.003)
+                                    "PhysicsJoints Preloaded Slider+Spring: snaps back onto valve seat when pressure drops!"))))))))))
+
+      (let [block (RigidBody.static (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.2 0.2)
+            pist  (RigidBody.new (Vector3.init 0.0 -1.0 0.0) (Quaternion.identity) 2.0 0.2 0.2 0.4 0.4 0.4)
+            flyw  (RigidBody.new (Vector3.init 0.0 0.5 0.0) (Quaternion.identity) 6.0 0.2 0.2 1.2 1.2 0.3)
+            jsld  (PhysicsJoints.create-at-world PHYS_JOINT_SLIDER &block &pist
+                    &(Vector3.init 0.0 -1.0 0.0) &(Vector3.init 0.0 1.0 0.0) -0.8 0.8 0.0 0.0)
+            jhng  (PhysicsJoints.create-at-world PHYS_JOINT_HINGE &block &flyw
+                    &(Vector3.init 0.0 0.5 0.0) &(Vector3.init 0.0 0.0 1.0) 1.0 -1.0 0.0 0.0)
+            jrod  (PhysicsJoints.create-between-points PHYS_JOINT_DISTANCE &pist &flyw
+                    &(Vector3.init 0.0 -1.0 0.0) &(Vector3.init 0.35 0.5 0.0) -1.0 1.0 -1.0 0.0 0.0 0.0)]
+        (do
+          (for [s 0 40]
+            (do
+              (RigidBody.apply-force! &pist &(Vector3.init 0.0 -120.0 0.0))
+              (for [k 0 4]
+                (do
+                  (ignore (PhysicsJoints.solve-pair! &jsld &block &pist 0.005 4 false))
+                  (ignore (PhysicsJoints.solve-pair! &jhng &block &flyw 0.005 4 false))
+                  (ignore (PhysicsJoints.solve-pair! &jrod &pist  &flyw 0.005 4 false))))
+              (RigidBody.step! &pist 0.005)
+              (RigidBody.step! &flyw 0.005)))
+          (let [wz-fw @(Vector3.z (Body.angular-velocity (RigidBody.body &flyw)))]
+            (set! state (Test.assert-true &state (< wz-fw -1.0)
+                          "PhysicsJoints Crank-Slider (Slider + Connecting Rod + Hinge Flywheel) converts downward piston thrust into flywheel spin with 0 lockup!")))))
+
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

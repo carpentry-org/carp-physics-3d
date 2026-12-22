@@ -20,24 +20,30 @@
 (use Body)
 (use RigidBody)
 
-(def PHYS_JOINT_WELD   0)
-(def PHYS_JOINT_BALL   1)
-(def PHYS_JOINT_HINGE  2)
-(def PHYS_JOINT_SLIDER 3)
+(def PHYS_JOINT_WELD     0)
+(def PHYS_JOINT_BALL     1)
+(def PHYS_JOINT_HINGE    2)
+(def PHYS_JOINT_SLIDER   3)
+(def PHYS_JOINT_DISTANCE 4)
+(def PHYS_JOINT_SPRING   5)
+(def PHYS_JOINT_ROPE     6)
 
 (deftype PhysicsJoint [
-  kind            Int              ;; `0=Weld, 1=Ball, 2=Hinge, 3=Slider`
+  kind            Int              ;; `0=Weld, 1=Ball, 2=Hinge, 3=Slider, 4=DistanceRod, 5=CoilSpring, 6=Rope`
   active          Bool
   broken          Bool
   anchor-a        (Vector3 Double) ;; Body A local offset from `RigidBody.geometric-center`
   anchor-b        (Vector3 Double) ;; Body B local offset from `RigidBody.geometric-center`
   axis-a          (Vector3 Double) ;; Body A local unit axis (`Hinge` axle / `Slider` rail)
   axis-b          (Vector3 Double) ;; Body B local unit axis (`Hinge` axle)
-  rel-rot         Quaternion       ;; Reference `conj(rot_A) * rot_B` for `Weld` & `Slider`
-  min-limit       Double           ;; `Slider` min axial travel (`meters`)
-  max-limit       Double           ;; `Slider` max axial travel
+  rel-rot         Quaternion       ;; Reference `conj(rot_A) * rot_B` for `Weld`, `Slider`, & `Hinge` twist zero
+  min-limit       Double           ;; `Slider`/`Spring` min travel (`m`) or `Hinge` min angle (`rad`); `min > max` disables stops
+  max-limit       Double           ;; `Slider`/`Spring`/`Rope` max travel (`m`) or `Hinge` max angle (`rad`)
   motor-vel       Double           ;; Target `Hinge` `rad/s` or `Slider` `m/s`
-  max-motor-force Double           ;; Max `Hinge` motor torque (`N*m`) or `Slider` force (`N`); `0.0` = free
+  max-motor-force Double           ;; Max `Hinge` motor torque (`N*m`) or `Slider` force (`N`); `0.0` = passive/free
+  spring-k        Double           ;; Implicit Hookean stiffness (`N/m` for `Slider`/`Spring`, `N*m/rad` for `Hinge`)
+  spring-damp     Double           ;; Implicit viscous damping (`N*s/m` for `Slider`/`Spring`, `N*m*s/rad` for `Hinge`)
+  spring-rest     Double           ;; Rest coordinate (`m` for `Slider`/`Distance`/`Spring`/`Rope`, `rad` for `Hinge`; `< min-limit` = valve preload!)
   break-force     Double           ;; Max linear force (`N`) before joint snaps; `<= 0.0` = unbreakable
   break-torque    Double           ;; Max torque (`N*m`) before joint snaps; `<= 0.0` = unbreakable
   last-force      Double           ;; Telemetry: last solved constraint force (`N`)
@@ -93,7 +99,35 @@
         ancA ancB axA axB rrot
         min-lim max-lim
         0.0 0.0
+        0.0 0.0 0.0
         break-force break-torque
+        0.0 0.0)))
+
+  (doc create-between-points
+    "creates a two-anchor point-to-point `PhysicsJoint` (`PHYS_JOINT_DISTANCE`, `PHYS_JOINT_SPRING`, or `PHYS_JOINT_ROPE`) between `world-pt-a` on `rb-a` and `world-pt-b` on `rb-b`.")
+  (defn create-between-points [kind rb-a rb-b world-pt-a world-pt-b rest-len min-lim max-lim spring-k spring-damp break-force]
+    (let [ga   (RigidBody.geometric-center rb-a)
+          gb   (RigidBody.geometric-center rb-b)
+          qa   (RigidBody.rotation rb-a)
+          qb   (RigidBody.rotation rb-b)
+          iqa  (Quaternion.conjugate qa)
+          iqb  (Quaternion.conjugate qb)
+          span (Vector3.sub world-pt-b world-pt-a)
+          dist (Vector3.mag &span)
+          wax  (if (> dist 0.000001) (Vector3.mul &span (/ 1.0 dist)) (Vector3.init 0.0 1.0 0.0))
+          ancA (Quaternion.rotate &iqa &(Vector3.sub world-pt-a &ga))
+          ancB (Quaternion.rotate &iqb &(Vector3.sub world-pt-b &gb))
+          axA  (Quaternion.rotate &iqa &wax)
+          axB  (Quaternion.rotate &iqb &wax)
+          rrot (Quaternion.normalize &(Quaternion.mul &iqa qb))
+          l0   (if (>= rest-len 0.0) rest-len dist)]
+      (PhysicsJoint.init
+        kind true false
+        ancA ancB axA axB rrot
+        min-lim max-lim
+        0.0 0.0
+        (max 0.0 spring-k) (max 0.0 spring-damp) l0
+        break-force 0.0
         0.0 0.0)))
 
   (doc set-motor! "configures rotary (`rad/s`, `N*m`) or linear (`m/s`, `N`) motor drive on `j`.")
@@ -101,6 +135,36 @@
     (do
       (PhysicsJoint.set-motor-vel! j target-vel)
       (PhysicsJoint.set-max-motor-force! j (max 0.0 max-force-or-torque))))
+
+  (doc set-spring! "configures implicit Hookean stiffness (`N/m` or `N*m/rad`), viscous damping, and rest coordinate / preload on `j`.")
+  (defn set-spring! [j stiffness damping rest-coord]
+    (do
+      (PhysicsJoint.set-spring-k! j (max 0.0 stiffness))
+      (PhysicsJoint.set-spring-damp! j (max 0.0 damping))
+      (PhysicsJoint.set-spring-rest! j rest-coord)))
+
+  ;; Unconditionally stable implicit Euler / XPBD 1D Delassus spring + damper impulse (`j_b` applied as `+j_b` on Body B, `-j_b` on Body A)
+  (defn- implicit-spring-impulse [q q-rest v k-eff ks cd dt]
+    (let [kd (+ (* ks dt) cd)]
+      (if (<= kd 0.0)
+        0.0
+        (let [num (* (- 0.0 dt) (+ (* ks (- q q-rest)) (* kd v)))
+              den (+ 1.0 (* k-eff (* dt kd)))]
+          (/ num (max 0.000000000001 den))))))
+
+  ;; Signed twist angle `theta in [-pi, pi]` of `qb` relative to `qa * rel_rot` around world unit axis `uA`
+  (defn- hinge-twist-angle [qa qb rel-rot uA]
+    (let [qref  (Quaternion.mul qa rel-rot)
+          iqref (Quaternion.conjugate &qref)
+          qtw   (Quaternion.normalize &(Quaternion.mul qb &iqref))
+          raw-w @(Quaternion.w &qtw)
+          sgn   (if (< raw-w 0.0) -1.0 1.0)
+          qw    (* raw-w sgn)
+          qv    (Vector3.init (* @(Quaternion.x &qtw) sgn)
+                              (* @(Quaternion.y &qtw) sgn)
+                              (* @(Quaternion.z &qtw) sgn))
+          ssin  (Vector3.dot &qv uA)]
+      (* 2.0 (Double.atan2 ssin qw))))
 
   (defn- apply-lin-imp! [rb-a rb-b rA rB imp]
     (let [nimp (Vector3.mul imp -1.0)]
@@ -179,8 +243,8 @@
                     kpt  (build-point-delassus rb-a rb-b &rA &rB)
                     kang (build-ang-delassus rb-a rb-b)]
                 (do
-                  ;; 1. Linear Constraint (`3-DOF` for Weld/Ball/Hinge; `2-DOF Rail + Axial Limits/Motor` for Slider)
-                  (if (/= kind PHYS_JOINT_SLIDER)
+                  ;; 1. Linear Constraint (`3-DOF` for Weld/Ball/Hinge; `2-DOF Rail + Axial Spring/Stops/Motor` for Slider; `1-DOF` for Distance/Spring/Rope)
+                  (if (or (= kind PHYS_JOINT_WELD) (or (= kind PHYS_JOINT_BALL) (= kind PHYS_JOINT_HINGE)))
                     (let [vA   (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
                           vB   (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
                           vrel (Vector3.sub &vA &vB)
@@ -190,55 +254,134 @@
                       (do
                         (apply-lin-imp! rb-a rb-b &rA &rB &imp)
                         (set! j-lin (Vector3.add &j-lin &imp))))
-                    (let [uA    (Vector3.normalize &(Quaternion.rotate qa (PhysicsJoint.axis-a j)))
-                          d     (Vector3.sub &pB &pA)
-                          s-ax  (Vector3.dot &d &uA)
-                          dperp (Vector3.sub &d &(Vector3.mul &uA s-ax))
-                          vA    (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
-                          vB    (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
-                          vrel  (Vector3.sub &vA &vB)
-                          vperp (Vector3.sub &vrel &(Vector3.mul &uA (Vector3.dot &vrel &uA)))
-                          rhs-p (Vector3.sub &(Vector3.mul &dperp beta-p) &vperp)
-                          imp0  (solve-sym3x3 &kpt &rhs-p)
-                          imp-p (Vector3.sub &imp0 &(Vector3.mul &uA (Vector3.dot &imp0 &uA)))]
-                      (do
-                        (apply-lin-imp! rb-a rb-b &rA &rB &imp-p)
-                        (set! j-lin (Vector3.add &j-lin &imp-p))
-                        (let [ku   (Body.mat3-mul-vec &kpt &uA)
-                              k-ax (max 0.000000000001 (Vector3.dot &uA &ku))
-                              vA2  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
-                              vB2  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
-                              v-ax (Vector3.dot &(Vector3.sub &vB2 &vA2) &uA)
-                              lo   @(PhysicsJoint.min-limit j)
-                              hi   @(PhysicsJoint.max-limit j)
-                              mmax @(PhysicsJoint.max-motor-force j)]
-                          (do
-                            (when (and (= it 0) (> mmax 0.0))
-                              (let [cap (* mmax dt)
-                                    jm  (Double.clamp (- 0.0 cap) cap (/ (- @(PhysicsJoint.motor-vel j) v-ax) k-ax))
-                                    im  (Vector3.mul &uA (- 0.0 jm))]
-                                (apply-lin-imp! rb-a rb-b &rA &rB &im)))
-                            (when (<= lo hi)
-                              (if (< s-ax lo)
-                                (let [vA3 (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
-                                      vB3 (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
-                                      vax (Vector3.dot &(Vector3.sub &vB3 &vA3) &uA)
-                                      jl  (max 0.0 (/ (- (* (- lo s-ax) beta-p) vax) k-ax))
-                                      il  (Vector3.mul &uA (- 0.0 jl))]
+                    (if (= kind PHYS_JOINT_SLIDER)
+                      (let [uA    (Vector3.normalize &(Quaternion.rotate qa (PhysicsJoint.axis-a j)))
+                            d     (Vector3.sub &pB &pA)
+                            s-ax  (Vector3.dot &d &uA)
+                            dperp (Vector3.sub &d &(Vector3.mul &uA s-ax))
+                            vA    (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                            vB    (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                            vrel  (Vector3.sub &vA &vB)
+                            vperp (Vector3.sub &vrel &(Vector3.mul &uA (Vector3.dot &vrel &uA)))
+                            rhs-p (Vector3.sub &(Vector3.mul &dperp beta-p) &vperp)
+                            imp0  (solve-sym3x3 &kpt &rhs-p)
+                            imp-p (Vector3.sub &imp0 &(Vector3.mul &uA (Vector3.dot &imp0 &uA)))]
+                        (do
+                          (apply-lin-imp! rb-a rb-b &rA &rB &imp-p)
+                          (set! j-lin (Vector3.add &j-lin &imp-p))
+                          (let [ku    (Body.mat3-mul-vec &kpt &uA)
+                                k-ax  (max 0.000000000001 (Vector3.dot &uA &ku))
+                                ks    @(PhysicsJoint.spring-k j)
+                                cd    @(PhysicsJoint.spring-damp j)
+                                srest @(PhysicsJoint.spring-rest j)
+                                lo    @(PhysicsJoint.min-limit j)
+                                hi    @(PhysicsJoint.max-limit j)
+                                mmax  @(PhysicsJoint.max-motor-force j)]
+                            (do
+                              (when (and (= it 0) (or (> ks 0.0) (> cd 0.0)))
+                                (let [vAs (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                      vBs (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                      vs  (Vector3.dot &(Vector3.sub &vBs &vAs) &uA)
+                                      js  (implicit-spring-impulse s-ax srest vs k-ax ks cd dt)
+                                      ims (Vector3.mul &uA (- 0.0 js))]
                                   (do
-                                    (apply-lin-imp! rb-a rb-b &rA &rB &il)
-                                    (set! j-lin (Vector3.add &j-lin &il))))
-                                (when (> s-ax hi)
+                                    (apply-lin-imp! rb-a rb-b &rA &rB &ims)
+                                    (set! j-lin (Vector3.add &j-lin &ims)))))
+                              (when (and (= it 0) (> mmax 0.0))
+                                (let [vA2 (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                      vB2 (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                      vax (Vector3.dot &(Vector3.sub &vB2 &vA2) &uA)
+                                      cap (* mmax dt)
+                                      jm  (Double.clamp (- 0.0 cap) cap (/ (- @(PhysicsJoint.motor-vel j) vax) k-ax))
+                                      im  (Vector3.mul &uA (- 0.0 jm))]
+                                  (do
+                                    (apply-lin-imp! rb-a rb-b &rA &rB &im)
+                                    (set! j-lin (Vector3.add &j-lin &im)))))
+                              (when (<= lo hi)
+                                (if (< s-ax lo)
                                   (let [vA3 (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
                                         vB3 (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
                                         vax (Vector3.dot &(Vector3.sub &vB3 &vA3) &uA)
-                                        jl  (min 0.0 (/ (- (* (- hi s-ax) beta-p) vax) k-ax))
+                                        jl  (max 0.0 (/ (- (* (- lo s-ax) beta-p) vax) k-ax))
                                         il  (Vector3.mul &uA (- 0.0 jl))]
                                     (do
                                       (apply-lin-imp! rb-a rb-b &rA &rB &il)
-                                      (set! j-lin (Vector3.add &j-lin &il))))))))))))
+                                      (set! j-lin (Vector3.add &j-lin &il))))
+                                  (when (> s-ax hi)
+                                    (let [vA3 (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                          vB3 (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                          vax (Vector3.dot &(Vector3.sub &vB3 &vA3) &uA)
+                                          jl  (min 0.0 (/ (- (* (- hi s-ax) beta-p) vax) k-ax))
+                                          il  (Vector3.mul &uA (- 0.0 jl))]
+                                      (do
+                                        (apply-lin-imp! rb-a rb-b &rA &rB &il)
+                                        (set! j-lin (Vector3.add &j-lin &il)))))))))))
+                      ;; Point-to-Point 1D Links: `PHYS_JOINT_DISTANCE` (connecting rod), `PHYS_JOINT_SPRING`, `PHYS_JOINT_ROPE`
+                      (let [d     (Vector3.sub &pB &pA)
+                            dist  (Vector3.mag &d)
+                            u     (if (> dist 0.000000000001)
+                                    (Vector3.mul &d (/ 1.0 dist))
+                                    (Vector3.normalize &(Quaternion.rotate qa (PhysicsJoint.axis-a j))))
+                            ku    (Body.mat3-mul-vec &kpt &u)
+                            k-ax  (max 0.000000000001 (Vector3.dot &u &ku))
+                            lo    @(PhysicsJoint.min-limit j)
+                            hi    @(PhysicsJoint.max-limit j)
+                            srest @(PhysicsJoint.spring-rest j)]
+                        (if (= kind PHYS_JOINT_DISTANCE)
+                          (let [l0  (max 0.0 srest)
+                                vA  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                vB  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                vax (Vector3.dot &(Vector3.sub &vB &vA) &u)
+                                jd  (/ (- (* (- l0 dist) beta-p) vax) k-ax)
+                                imd (Vector3.mul &u (- 0.0 jd))]
+                            (do
+                              (apply-lin-imp! rb-a rb-b &rA &rB &imd)
+                              (set! j-lin (Vector3.add &j-lin &imd))))
+                          (if (= kind PHYS_JOINT_ROPE)
+                            (let [lmax (if (<= lo hi) (max 0.0 hi) (max 0.0 srest))]
+                              (when (> dist lmax)
+                                (let [vA  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                      vB  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                      vax (Vector3.dot &(Vector3.sub &vB &vA) &u)
+                                      jr  (min 0.0 (/ (- (* (- lmax dist) beta-p) vax) k-ax))
+                                      imr (Vector3.mul &u (- 0.0 jr))]
+                                  (do
+                                    (apply-lin-imp! rb-a rb-b &rA &rB &imr)
+                                    (set! j-lin (Vector3.add &j-lin &imr))))))
+                            (when (= kind PHYS_JOINT_SPRING)
+                              (do
+                                (when (= it 0)
+                                  (let [ks  @(PhysicsJoint.spring-k j)
+                                        cd  @(PhysicsJoint.spring-damp j)
+                                        vA  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                        vB  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                        vax (Vector3.dot &(Vector3.sub &vB &vA) &u)
+                                        js  (implicit-spring-impulse dist (max 0.0 srest) vax k-ax ks cd dt)
+                                        ims (Vector3.mul &u (- 0.0 js))]
+                                    (do
+                                      (apply-lin-imp! rb-a rb-b &rA &rB &ims)
+                                      (set! j-lin (Vector3.add &j-lin &ims)))))
+                                (when (<= lo hi)
+                                  (if (< dist lo)
+                                    (let [vA  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                          vB  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                          vax (Vector3.dot &(Vector3.sub &vB &vA) &u)
+                                          jl  (max 0.0 (/ (- (* (- lo dist) beta-p) vax) k-ax))
+                                          il  (Vector3.mul &u (- 0.0 jl))]
+                                      (do
+                                        (apply-lin-imp! rb-a rb-b &rA &rB &il)
+                                        (set! j-lin (Vector3.add &j-lin &il))))
+                                    (when (> dist hi)
+                                      (let [vA  (Vector3.add (Body.velocity b-a) &(Vector3.cross (Body.angular-velocity b-a) &rA))
+                                            vB  (Vector3.add (Body.velocity b-b) &(Vector3.cross (Body.angular-velocity b-b) &rB))
+                                            vax (Vector3.dot &(Vector3.sub &vB &vA) &u)
+                                            jl  (min 0.0 (/ (- (* (- hi dist) beta-p) vax) k-ax))
+                                            il  (Vector3.mul &u (- 0.0 jl))]
+                                        (do
+                                          (apply-lin-imp! rb-a rb-b &rA &rB &il)
+                                          (set! j-lin (Vector3.add &j-lin &il))))))))))))))
 
-                  ;; 2. Angular Constraint (`3-DOF` for Weld/Slider; `2-DOF Axle + 1-DOF Motor` for Hinge)
+                  ;; 2. Angular Constraint (`3-DOF` for Weld/Slider; `2-DOF Axle + Torsion Spring/Stops/Motor` for Hinge; `0-DOF` free pivot for Ball/Distance/Spring/Rope)
                   (if (or (= kind PHYS_JOINT_WELD) (= kind PHYS_JOINT_SLIDER))
                     (let [erot  (Body.quat-error-vec3 (RigidBody.rotation rb-a) (RigidBody.rotation rb-b) (PhysicsJoint.rel-rot j))
                           wrel  (Vector3.sub (Body.angular-velocity b-a) (Body.angular-velocity b-b))
@@ -259,15 +402,48 @@
                         (do
                           (apply-ang-imp! rb-a rb-b &ias)
                           (set! j-ang (Vector3.add &j-ang &ias))
-                          (let [mmax @(PhysicsJoint.max-motor-force j)]
-                            (when (and (= it 0) (> mmax 0.0))
-                              (let [ku     (Body.mat3-mul-vec &kang &uA)
-                                    k-tw   (max 0.000000000001 (Vector3.dot &uA &ku))
-                                    w-tw   (Vector3.dot &(Vector3.sub (Body.angular-velocity b-b) (Body.angular-velocity b-a)) &uA)
-                                    cap    (* mmax dt)
-                                    jm     (Double.clamp (- 0.0 cap) cap (/ (- @(PhysicsJoint.motor-vel j) w-tw) k-tw))
-                                    im-ang (Vector3.mul &uA (- 0.0 jm))]
-                                (apply-ang-imp! rb-a rb-b &im-ang)))))))))))
+                          (let [ku    (Body.mat3-mul-vec &kang &uA)
+                                k-tw  (max 0.000000000001 (Vector3.dot &uA &ku))
+                                ks    @(PhysicsJoint.spring-k j)
+                                cd    @(PhysicsJoint.spring-damp j)
+                                trest @(PhysicsJoint.spring-rest j)
+                                lo    @(PhysicsJoint.min-limit j)
+                                hi    @(PhysicsJoint.max-limit j)
+                                mmax  @(PhysicsJoint.max-motor-force j)
+                                theta (if (or (<= lo hi) (> ks 0.0))
+                                        (hinge-twist-angle (RigidBody.rotation rb-a) (RigidBody.rotation rb-b) (PhysicsJoint.rel-rot j) &uA)
+                                        0.0)]
+                            (do
+                              (when (and (= it 0) (or (> ks 0.0) (> cd 0.0)))
+                                (let [wtw (Vector3.dot &(Vector3.sub (Body.angular-velocity b-b) (Body.angular-velocity b-a)) &uA)
+                                      js  (implicit-spring-impulse theta trest wtw k-tw ks cd dt)
+                                      ims (Vector3.mul &uA (- 0.0 js))]
+                                  (do
+                                    (apply-ang-imp! rb-a rb-b &ims)
+                                    (set! j-ang (Vector3.add &j-ang &ims)))))
+                              (when (and (= it 0) (> mmax 0.0))
+                                (let [w-tw   (Vector3.dot &(Vector3.sub (Body.angular-velocity b-b) (Body.angular-velocity b-a)) &uA)
+                                      cap    (* mmax dt)
+                                      jm     (Double.clamp (- 0.0 cap) cap (/ (- @(PhysicsJoint.motor-vel j) w-tw) k-tw))
+                                      im-ang (Vector3.mul &uA (- 0.0 jm))]
+                                  (do
+                                    (apply-ang-imp! rb-a rb-b &im-ang)
+                                    (set! j-ang (Vector3.add &j-ang &im-ang)))))
+                              (when (<= lo hi)
+                                (if (< theta lo)
+                                  (let [wtw (Vector3.dot &(Vector3.sub (Body.angular-velocity b-b) (Body.angular-velocity b-a)) &uA)
+                                        jl  (max 0.0 (/ (- (* (- lo theta) beta-a) wtw) k-tw))
+                                        il  (Vector3.mul &uA (- 0.0 jl))]
+                                    (do
+                                      (apply-ang-imp! rb-a rb-b &il)
+                                      (set! j-ang (Vector3.add &j-ang &il))))
+                                  (when (> theta hi)
+                                    (let [wtw (Vector3.dot &(Vector3.sub (Body.angular-velocity b-b) (Body.angular-velocity b-a)) &uA)
+                                          jl  (min 0.0 (/ (- (* (- hi theta) beta-a) wtw) k-tw))
+                                          il  (Vector3.mul &uA (- 0.0 jl))]
+                                      (do
+                                        (apply-ang-imp! rb-a rb-b &il)
+                                        (set! j-ang (Vector3.add &j-ang &il))))))))))))))))
 
             (let [f-mag (* (Vector3.mag &j-lin) inv-dt)
                   t-mag (* (Vector3.mag &j-ang) inv-dt)
